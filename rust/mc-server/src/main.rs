@@ -121,6 +121,8 @@ fn dispatch(name: &str, args: &serde_json::Value) -> Result<serde_json::Value, S
             get_str(args, "dir"),
             get_str(args, "which"),
         )?)),
+        "source_preview" => Ok(s!(mc_api::source_preview(get_str(args, "dir"),
+            get_u32(args, "height", 480), mc_api::next_source_preview())?)),
         "export" => Ok(s!(mc_api::export(get_str(args, "dir"), get_str(args, "edit"), get_str(args, "out"), args.get("format").and_then(|v| v.as_str()).map(|x| x.to_string()), get_opt_i32(args, "quality"), get_opt_i32(args, "width"), get_opt_i32(args, "fps"))?)),
         other => Err(format!("unknown command: {other}")),
     }
@@ -268,6 +270,17 @@ fn handle(mut stream: TcpStream, ui: Arc<PathBuf>) {
         return;
     }
 
+    if method == "GET" && path.starts_with("/media?p=") {
+        let file = PathBuf::from(url_decode(path[9..].split('&').next().unwrap_or("")));
+        if let (Ok(root), Ok(file)) = (mc_api::captures_root().canonicalize(), file.canonicalize()) {
+            if file.starts_with(root) && file.extension().is_some_and(|ext| ext == "mp4") {
+                serve_media(&mut stream, &file.to_string_lossy(), &range_hdr);
+                return;
+            }
+        }
+        send(&mut stream, "404 Not Found", "text/plain", b"no such media");
+        return;
+    }
     // ---- static
     let rel = if path == "/" { "/index.html".to_string() } else { path.clone() };
     let rel = rel.split('?').next().unwrap_or("").to_string();

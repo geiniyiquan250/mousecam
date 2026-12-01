@@ -204,6 +204,12 @@ html, body {
 .vp-head .chip { white-space: nowrap; }
 .vp-head .head-btn,
 .vp-head .sel-mini { white-space: nowrap; }
+#qualityStatus:empty, #btnProxy.is-hidden,
+#proxyProgress.is-hidden, #proxyPercent.is-hidden { display: none; }
+.vp:has(#previewQuality) { container-type: inline-size; }
+@container (max-width: 430px) {
+  .vp-head #expandInfo, .vp-head #cropInfo { display: none; }
+}
 #recMonitor { max-width: 210px; }
 .vp-title {
   color: var(--text-2);

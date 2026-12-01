@@ -1208,6 +1208,45 @@ mod aspect_tests {
     use super::*;
 
     #[test]
+    fn full_source_previews_preserve_time_and_reuse_cache() {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+        let ff = find_ffmpeg().expect("FFmpeg required for preview integration test");
+        let dir = std::env::temp_dir().join(format!("mc-source-preview-{}-{}",
+            std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&dir).unwrap();
+        let master = dir.join("master.mp4");
+        let input = Command::new(&ff).creation_flags(0x08000000)
+            .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=60:duration=4",
+                "-c:v", "libx264", "-threads", "4", "-preset", "ultrafast"]).arg(&master).output().unwrap();
+        assert!(input.status.success(), "{}", String::from_utf8_lossy(&input.stderr));
+        let dir_str = dir.to_string_lossy().to_string();
+        for (height, size) in [(480, "854x480"), (720, "1280x720")] {
+            let path = source_preview(dir_str.clone(), height, next_source_preview()).unwrap();
+            let file = std::path::Path::new(&path);
+            let modified = file.metadata().unwrap().modified().unwrap();
+            assert_eq!(source_preview(dir_str.clone(), height, next_source_preview()).unwrap(), path);
+            assert_eq!(file.metadata().unwrap().modified().unwrap(), modified);
+            let decode = Command::new(&ff).creation_flags(0x08000000)
+                .args(["-hide_banner", "-ss", "3", "-i"]).arg(file)
+                .args(["-frames:v", "1", "-f", "null", "-"]).output().unwrap();
+            let info = String::from_utf8_lossy(&decode.stderr);
+            assert!(decode.status.success() && info.contains(size) && info.contains("30 fps")
+                && info.contains("frame=    1"), "{info}");
+            let duration = mc_engine::ffmpeg::media_duration(&ff, file);
+            assert!((duration - 4.0).abs() <= 1.0 / 30.0, "{duration}");
+            let start = Instant::now();
+            let decoded = Command::new(&ff).creation_flags(0x08000000)
+                .args(["-v", "error", "-threads", "2", "-i"]).arg(file)
+                .args(["-f", "null", "-"]).output().unwrap();
+            assert!(decoded.status.success());
+            println!("{size}: decoded {duration:.2} source seconds in {:.3}s including process startup",
+                start.elapsed().as_secs_f64());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn proxy_keeps_framing_and_invalid_params_do_not_replace_hotkey_settings() {
         let mut s = Settings::default();
         parse_edit("aspect 6\naspect_custom 2 1").cam.apply(&mut s).unwrap();
@@ -1348,6 +1387,66 @@ pub fn media_path(dir: String, which: String) -> Result<String, String> {
 
 pub fn proxy_exists(dir: String) -> bool {
     PathBuf::from(&dir).join("proxy.mp4").is_file()
+}
+
+// Only the selected take and quality need an encoder. Keep the child here so
+// changing the selection or closing the window can stop a long encode.
+static SOURCE_JOB: Mutex<(u64, Option<(std::process::Child, PathBuf)>)> = Mutex::new((0, None));
+
+pub fn next_source_preview() -> u64 {
+    let mut job = SOURCE_JOB.lock().unwrap();
+    job.0 += 1;
+    if let Some((mut child, tmp)) = job.1.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_file(tmp);
+    }
+    job.0
+}
+
+pub fn source_preview(dir: String, height: u32, id: u64) -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let master = PathBuf::from(media_path(dir, "master".into())?);
+    let max_w = match height {
+        0 => return Ok(master.display().to_string()),
+        480 => 854, 720 => 1280,
+        _ => return Err("不支持的预览清晰度".into()),
+    };
+    let meta = master.metadata().map_err(|e| e.to_string())?;
+    let modified = meta.modified().map_err(|e| e.to_string())?
+        .duration_since(std::time::UNIX_EPOCH).map_err(|e| e.to_string())?.as_nanos();
+    let out = master.with_file_name(format!("preview-{height}-{}-{modified}.mp4", meta.len()));
+    if out.metadata().is_ok_and(|m| m.len() > 0) { return Ok(out.display().to_string()); }
+    let ff = find_ffmpeg().ok_or("找不到 ffmpeg.exe")?;
+    let tmp = out.with_extension(format!("{}-{id}.tmp", std::process::id()));
+    let scale = format!("fps='if(gt(source_fps,0),min(source_fps,30),30)',scale=w='min(iw,{max_w})':h='min(ih,{height})':force_original_aspect_ratio=decrease:force_divisible_by=2:flags=fast_bilinear,setsar=1");
+    {
+        let mut job = SOURCE_JOB.lock().unwrap();
+        if job.0 != id { return Err("预览已切换".into()); }
+        let child = Command::new(ff).creation_flags(0x08004000) // hidden, below normal priority
+            .args(["-nostdin", "-loglevel", "error", "-y", "-threads", "2", "-i"]).arg(&master)
+            .args(["-map", "0:v:0", "-an", "-filter_threads", "1", "-vf", &scale,
+                "-c:v", "libx264", "-threads", "2", "-preset", "ultrafast", "-crf", "23",
+                "-g", "8", "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-f", "mp4"])
+            .arg(&tmp).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
+        job.1 = Some((child, tmp.clone()));
+    }
+    loop {
+        std::thread::sleep(Duration::from_millis(75));
+        let mut job = SOURCE_JOB.lock().unwrap();
+        if job.0 != id { return Err("预览已切换".into()); }
+        let child = &mut job.1.as_mut().unwrap().0;
+        let result = match child.try_wait() {
+            Ok(None) => continue,
+            Ok(Some(s)) if s.success() => std::fs::rename(&tmp, &out).map_err(|e| e.to_string()),
+            Ok(Some(s)) => Err(format!("预览编码失败 ({s})")),
+            Err(e) => { let _ = child.kill(); let _ = child.wait(); Err(e.to_string()) }
+        };
+        job.1 = None;
+        if result.is_err() { let _ = std::fs::remove_file(&tmp); }
+        return result.map(|_| out.display().to_string());
+    }
 }
 
 /// The proxy segment that covers a given output second, as

@@ -137,6 +137,7 @@ if (process.argv[2] === '--aspect-selftest') {
   const video = { readyState: 0, addEventListener(event, fn) { if (event === 'loadedmetadata') loaded = fn; } };
   const seg = { path: 'old-aspect.mp4' }, shown = [], removed = [];
   box.loadSegmentInto = () => video;
+  box.activeProxyEl = () => ({ pause() {} });
   box.segmentAt = () => seg;
   box.showProxyElement = (which, show) => { shown.push([which, show]); };
   box.localStorage = { removeItem: (key) => removed.push(key) };
@@ -147,7 +148,7 @@ if (process.argv[2] === '--aspect-selftest') {
   vm.runInContext(section('async function syncProxyTo(', '// How much of the timeline'), box);
   const proxyLoad = box.syncProxyTo(0);
   box.invalidateProxy();
-  loaded();
+  video.readyState = 1; loaded();
   assert.equal(await proxyLoad, false);
   assert.equal(state.proxySeg, null);
   assert.equal(state.proxyManifest, null);

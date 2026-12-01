@@ -4,7 +4,12 @@ MouseCam 自身以 **GPL-3.0** 发布（见 LICENSE）。随包分发或链接�
 
 ## 1. ffmpeg（随包附带 `ffmpeg.exe`）
 
-**当前使用的构建包含 `libx264` 与 `libx265`，这两个库是 GPL v2+。**
+Windows x64 随包使用 FFmpeg `n9.0.2-62-gac1c6e003f-20261123`，包含动画 WebP 编码器 `libwebp_anim`，支持读回多帧 WebP。该静态 GPL 构建还包含 GPL v2+ 的 `libx264` 和 `libx265`。
+
+- [固定版本的 Windows x64 GPL 压缩包](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-23-12-43/ffmpeg-n9.0.2-62-gac1c6e003f-win64-gpl-9.0.zip)
+- ZIP SHA-256：`c33e49c5d1e5d5b7c138de9470a414aeb75a9bcba0670622fd111d10946c7b37`
+- `bin/ffmpeg.exe` SHA-256：`203a2092eb11e32241a32038e8385258bc4ab4f6271047c5529efbb5e042624e`（约 160.5 MiB）
+- [FFmpeg 源码修订](https://github.com/FFmpeg/FFmpeg/commit/ac1c6e003f)和[构建发布记录](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-11-23-12-43)
 
 本程序同样以 GPL-3.0 发布，两者兼容，不存在授权冲突。剩下的义务只有一条：**分发二进制时提供 ffmpeg 对应的源码，或给出有效期内的书面获取承诺**（GPL v2 §3 / GPL v3 §6）。最简单的做法是在 Release 页面附上 ffmpeg 的版本与源码地址。
 
@@ -14,7 +19,7 @@ MouseCam 自身以 **GPL-3.0** 发布（见 LICENSE）。随包分发或链接�
 |---|---|---|
 | 随包附上 ffmpeg 源码 / 提供下载链接 | 最简单，满足 GPL v2 §3 | 安装包或下载页要多一个源码包 |
 | 换 **LGPL** 构建的 ffmpeg（`--disable-gpl`，去掉 x264/x265） | 只需提供 ffmpeg 自身的源码与构建说明，不传染主程序 | 失去 `libx264` / `libx265` 软件编码，H.264/H.265 只能走 NVENC 或系统编码器 |
-| 改用进程内 Media Foundation 编码 | 无 GPL 组件，可省掉 77 MB 的 ffmpeg.exe | 需要自己补齐 VP9 / ProRes / GIF 等格式矩阵 |
+| 改用进程内 Media Foundation 编码 | 无 GPL 组件，可省掉随包的 ffmpeg.exe | 需要自己补齐 VP9 / ProRes / GIF / WebP 等格式矩阵 |
 
 此外 H.264 / H.265 还涉及 **MPEG-LA 专利池**，商业分发通常需要评估（多数桌面录屏产品通过操作系统自带的编解码器规避）。
 

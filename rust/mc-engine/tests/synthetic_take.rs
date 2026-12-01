@@ -29,6 +29,35 @@ fn temp_root() -> PathBuf {
 }
 
 #[test]
+fn animated_webp_decodes_all_frames() {
+    use mc_engine::ffmpeg::{FrameWriter, VideoFormat};
+    use std::os::windows::process::CommandExt;
+    let Some(ffmpeg) = find_ffmpeg() else {
+        eprintln!("skipped: no ffmpeg on this machine");
+        return;
+    };
+    let root = temp_root();
+    let path = root.join("animated.webp");
+    let mut writer = FrameWriter::open(&ffmpeg, &path, 64, 48, 10, VideoFormat::WebPAnim, 18).unwrap();
+    for color in [0xffff0000, 0xff00ff00, 0xff0000ff] {
+        writer.write_frame(&vec![color; 64 * 48]).unwrap();
+    }
+    let (code, reason) = writer.finish();
+    assert_eq!(code, 0, "{reason}");
+    let decoded = std::process::Command::new(ffmpeg).creation_flags(0x08000000)
+        .args(["-v", "error", "-i"]).arg(&path)
+        .args(["-fps_mode", "passthrough", "-f", "framemd5", "-"]).output().unwrap();
+    assert!(decoded.status.success(), "{}", String::from_utf8_lossy(&decoded.stderr));
+    let output = String::from_utf8(decoded.stdout).unwrap();
+    let frames: Vec<_> = output.lines().filter(|l| l.starts_with("0,")).collect();
+    assert_eq!(frames.len(), 3, "{output}");
+    let hashes: std::collections::HashSet<_> = frames.iter().map(|l| l.rsplit(',').next().unwrap()).collect();
+    assert_eq!(hashes.len(), 3, "{output}");
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
+
+#[test]
 fn synthetic_take_is_self_describing() {
     let Some(ffmpeg) = find_ffmpeg() else {
         eprintln!("skipped: no ffmpeg on this machine");

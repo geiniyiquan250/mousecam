@@ -102,6 +102,10 @@ const state = {
   trims: [],            // [{a, b}, ...] kept ranges; empty = whole clip
   speeds: [],           // [{a, b, speed}, ...] speed regions, source seconds
   speedSel: -1,         // index of the region whose slider is showing
+  // Only one region may have its edges unlocked at a time. Dragging a boundary
+  // used to hit whichever happened to be nearest, which made adjacent regions
+  // impossible to adjust without disturbing the other.
+  speedEdit: -1,
   kfs: [],              // [{t, x, y}] manual follow points
   kfMode: false,
   trimMode: false,
@@ -863,6 +867,7 @@ function applyEditState(json) {
   state.trims = o.trims || [];
   state.speeds = o.speeds || [];
   state.speedSel = -1;
+  state.speedEdit = -1;
   syncSpeedControls();
   state.kfs = o.kfs || [];
   Object.assign(state.edit, o.edit || {});
@@ -908,6 +913,7 @@ function applyLoadedEdit(st) {
   state.trims = (st.trims || []).map(([a, b]) => ({ a, b }));
   state.speeds = (st.speeds || []).map(([a, b, speed]) => ({ a, b, speed }));
   state.speedSel = -1;
+  state.speedEdit = -1;
   syncSpeedControls();
   state.kfs = (st.kfs || []).map(([t, x, y]) => ({ t, x, y }));
   buildParams('paramsGrid');
@@ -1025,6 +1031,7 @@ $('btnSpeedClear').onclick = () => {
   pushUndo();
   state.speeds = [];
   state.speedSel = -1;
+  state.speedEdit = -1;
   syncSpeedControls();
   scheduleSaveEdit();
   drawTimeline();
@@ -1161,6 +1168,7 @@ async function selectClip(dir) {
   state.trims = [];
   state.speeds = [];
   state.speedSel = -1;
+  state.speedEdit = -1;
   syncSpeedControls();
   state.kfs = [];
   try {
@@ -1868,14 +1876,27 @@ const SPEED_DEL_INSET = 11;
 function speedDeleteSpot(g, i, laneY) {
   const e = speedEdges(g)[i];
   if (!e) return null;
-  if (e.b - e.a < SPEED_DEL_INSET + SPEED_DEL_R + 3) return null;
+  // Needs room for both badges, since the lock sits at the other end.
+  if (e.b - e.a < SPEED_DEL_INSET * 2 + SPEED_DEL_R + 3) return null;
   return { x: e.a + SPEED_DEL_INSET, y: laneY + SPEED_DEL_INSET };
+}
+
+// The edit lock, at the region's top-right corner. It has to exist even on a
+// narrow box - that is where adjusting a fiddly region begins - so it wins the
+// space and the minus badge is the one that steps aside.
+function speedEditSpot(g, i, laneY) {
+  const e = speedEdges(g)[i];
+  if (!e) return null;
+  if (e.b - e.a < SPEED_DEL_R * 2 + 6) return null;
+  return { x: e.b - SPEED_DEL_INSET, y: laneY + SPEED_DEL_INSET };
 }
 
 function deleteSpeedRegion(i) {
   if (i < 0 || i >= state.speeds.length) return;
   pushUndo();
   state.speeds.splice(i, 1);
+  if (state.speedEdit === i) state.speedEdit = -1;
+  else if (state.speedEdit > i) state.speedEdit--;
   if (state.speedSel === i) state.speedSel = -1;
   else if (state.speedSel > i) state.speedSel--;
   normalizeSpeeds();
@@ -1891,6 +1912,8 @@ function normalizeSpeeds() {
   const dur = state.clip ? state.clip.duration : Infinity;
   const fps = state.bake ? state.bake.fps : 30;
   const minGap = 3 / fps;
+  // Overlaps are kept: regions stack instead of truncating, so a span can be
+  // sped up again without redrawing everything around it.
   const list = state.speeds
     .map((v) => ({
       a: Math.max(0, Math.min(v.a, v.b)),
@@ -1899,27 +1922,37 @@ function normalizeSpeeds() {
     }))
     .filter((v) => v.b - v.a >= minGap)
     .sort((x, y) => x.a - y.a);
-  const merged = [];
-  for (const v of list) {
-    const last = merged[merged.length - 1];
-    if (last && v.a < last.b - 1e-6) {
-      if (v.b > last.b) merged.push({ a: last.b, b: v.b, speed: v.speed });
-    } else {
-      merged.push(v);
-    }
+  // Sorting can move a region to another index, and filtering can drop one, so
+  // a lock held by index would end up on a different region. Release it rather
+  // than silently unlock the wrong one.
+  if (list.length !== state.speeds.length) {
+    state.speedEdit = -1;
+    state.speedSel = -1;
+  } else if (state.speedEdit >= 0) {
+    const locked = state.speeds[state.speedEdit];
+    const moved = list.findIndex(
+      (r) => r.a === locked.a && r.b === locked.b && r.speed === locked.speed
+    );
+    state.speedEdit = moved;
+    state.speedSel = moved;
   }
-  state.speeds = merged;
-  if (state.speedSel >= merged.length) state.speedSel = merged.length - 1;
+  state.speeds = list;
+  if (state.speedSel >= list.length) state.speedSel = list.length - 1;
 }
 
 function speedTotal() {
   return state.speeds.reduce((sum, v) => sum + Math.max(0, v.b - v.a), 0);
 }
 
-// Plain speed at a source second, regions assumed non-overlapping.
+// Playback speed at a source second. Regions stack: every one covering `t`
+// multiplies in, clamped to what the frame map can express. Mirrors
+// edit::speed_at.
+const SPEED_EFFECTIVE_MIN = 0.1;
+const SPEED_EFFECTIVE_MAX = 8;
 function speedRate(t) {
-  for (const v of state.speeds) if (t >= v.a && t < v.b) return v.speed;
-  return 1;
+  let v = 1;
+  for (const r of state.speeds) if (t >= r.a && t < r.b) v *= r.speed;
+  return Math.max(SPEED_EFFECTIVE_MIN, Math.min(SPEED_EFFECTIVE_MAX, v));
 }
 
 // Kept ranges in source seconds, in play order.
@@ -2014,7 +2047,15 @@ function syncSpeedControls() {
   if (pick) {
     const sel = state.speeds[state.speedSel];
     pick.style.display = sel ? '' : 'none';
-    if (sel) pick.value = String(sel.speed);
+    if (sel) {
+      pick.value = String(sel.speed);
+      // The picker edits one region; the span may play faster because other
+      // regions lie on top of it, so say what the stack actually resolves to.
+      const eff = speedRate((sel.a + sel.b) / 2);
+      pick.title = Math.abs(eff - sel.speed) < 1e-6
+        ? '选中区间的播放倍速'
+        : `本段 ${sel.speed}×，叠加后实际 ${eff}×`;
+    }
   }
 }
 
@@ -2025,6 +2066,11 @@ function setSpeed(v) {
   pushUndo();
   state.speeds[i].speed = Math.max(SPEED_MIN, Math.min(SPEED_MAX, v));
   state.speedSel = i;
+  const r = state.speeds[i];
+  const eff = speedRate((r.a + r.b) / 2);
+  if (Math.abs(eff - r.speed) > 1e-6) {
+    toast(`本段 ${r.speed}×，叠加后实际 ${eff}×`, 2600);
+  }
   syncSpeedControls();
   drawTimeline();
   drawLeft();
@@ -2138,6 +2184,10 @@ function drawTimeline() {
   }
 
   // ---- speed regions (drawn above the trim tint, below the playhead)
+  //
+  // Two passes. The first draws the boxes and labels, the second the badges on
+  // top: a region nested inside another used to have its badges painted over by
+  // the newer box, leaving its lock unreachable.
   const se = speedEdges(g);
   if (se.length) {
     ctx.save();
@@ -2147,9 +2197,17 @@ function drawTimeline() {
       const heat = Math.min(1, Math.abs(Math.log2(speed)) / 2);
       const w = Math.max(1, se[i].b - se[i].a);
       const sel = i === state.speedSel;
+      const unlocked = state.speedEdit === i;
       const hue = fast ? '255,176,79' : '120,180,255';
-      ctx.fillStyle = `rgba(${hue},${0.10 + 0.16 * heat})`;
-      ctx.fillRect(se[i].a, laneY, w, laneH);
+      // A region drawn on top of an earlier one only contributes its outline:
+      // filling again would hide the one underneath, and with it its label.
+      const covered = state.speeds.slice(0, i).some(
+        (r) => r.a < state.speeds[i].b && r.b > state.speeds[i].a
+      );
+      if (!covered) {
+        ctx.fillStyle = `rgba(${hue},${0.10 + 0.16 * heat})`;
+        ctx.fillRect(se[i].a, laneY, w, laneH);
+      }
 
       if (sel) {
         // a soft halo so the selected region reads at a glance
@@ -2157,27 +2215,86 @@ function drawTimeline() {
         ctx.lineWidth = 6;
         ctx.strokeRect(se[i].a - 1, laneY + .5, w + 2, laneH - 1);
       }
+      // A locked region's outline is dashed: its edges will not answer a drag,
+      // and only the unlocked one gets drawable end caps.
+      ctx.setLineDash(unlocked === false && i !== state.speedEdit ? [4, 3] : []);
       ctx.strokeStyle = `rgba(${hue},${sel ? 1 : 0.7})`;
       ctx.lineWidth = sel ? 2 : 1.4;
       ctx.strokeRect(se[i].a + .5, laneY + .5, w - 1, laneH - 1);
+      ctx.setLineDash([]);
 
-      // the factor, when the span is wide enough to hold the label
+      if (state.speedEdit === i) {
+        // end caps, only while this region is the unlocked one
+        for (const x of [se[i].a, se[i].b]) {
+          ctx.beginPath();
+          ctx.arc(x, laneY + laneH / 2, 4.5, 0, Math.PI * 2);
+          ctx.fillStyle = `rgba(${hue},1)`;
+          ctx.fill();
+          ctx.strokeStyle = '#0a0d12';
+          ctx.lineWidth = 1.4;
+          ctx.stroke();
+        }
+      }
+
+      // Show the factor that will actually play here. Where regions stack that
+      // is their product, so a 2× drawn over a 2× stretch reads 4×, not 2×.
       const del = speedDeleteSpot(g, i, laneY);
       const labelShift = del ? SPEED_DEL_R * 2 + 2 : 0;
       if (se[i].b - se[i].a > 34 + labelShift) {
+        const eff = speedRate((state.speeds[i].a + state.speeds[i].b) / 2);
+        const label = Math.abs(eff - speed) < 1e-6 ? `${speed}×` : `${speed}× → ${eff}×`;
         ctx.font = '10px "Segoe UI", system-ui, sans-serif';
         ctx.fillStyle = fast ? 'rgba(255,205,150,.95)' : 'rgba(185,215,255,.95)';
         ctx.textBaseline = 'middle';
         ctx.textAlign = 'center';
-        ctx.fillText(`${speed}×`, (se[i].a + se[i].b + labelShift) / 2, laneY + laneH - 10);
+        ctx.fillText(label, (se[i].a + se[i].b + labelShift) / 2, laneY + laneH - 10);
         ctx.textAlign = 'start';
       }
+    }
 
-      // per-region remove button: 清除变速 still drops them all, this drops one
+    // second pass: the badges, above every box. They only exist while 变速 is
+    // armed - outside it a stray click must not be able to erase a region.
+    for (let i = 0; i < se.length && state.speedMode; i++) {
+      const sel = i === state.speedSel;
+      const unlocked = state.speedEdit === i;
+      const hue = state.speeds[i].speed >= 1 ? '255,176,79' : '120,180,255';
+
+      const tog = speedEditSpot(g, i, laneY);
+      if (tog) {
+        ctx.beginPath();
+        ctx.arc(tog.x, tog.y, SPEED_DEL_R, 0, Math.PI * 2);
+        ctx.fillStyle = unlocked ? 'rgba(46,230,168,.95)' : 'rgba(12,16,22,.82)';
+        ctx.fill();
+        ctx.strokeStyle = unlocked ? 'rgba(12,16,22,.55)' : 'rgba(150,170,200,.85)';
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
+        const ink = unlocked ? '#0a0d12' : 'rgba(190,205,230,1)';
+        ctx.strokeStyle = ink;
+        ctx.fillStyle = ink;
+        ctx.lineWidth = 1.5;
+        if (unlocked) {
+          // open padlock: the shackle is lifted off the body
+          ctx.beginPath();
+          ctx.arc(tog.x - 1.2, tog.y - 2.4, 1.8, Math.PI, Math.PI * 2);
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.moveTo(tog.x - 3.0, tog.y - 2.4);
+          ctx.lineTo(tog.x - 3.0, tog.y + 0.4);
+          ctx.stroke();
+        } else {
+          // closed padlock
+          ctx.beginPath();
+          ctx.arc(tog.x, tog.y - 1.6, 1.7, Math.PI, Math.PI * 2);
+          ctx.stroke();
+        }
+        ctx.fillRect(tog.x - 3.0, tog.y + 0.4, 6, 3.4);
+      }
+
+      const del = speedDeleteSpot(g, i, laneY);
       if (del) {
         ctx.beginPath();
         ctx.arc(del.x, del.y, SPEED_DEL_R, 0, Math.PI * 2);
-        ctx.fillStyle = sel ? `rgba(${hue},.95)` : 'rgba(12,16,22,.72)';
+        ctx.fillStyle = sel ? `rgba(${hue},.95)` : 'rgba(12,16,22,.82)';
         ctx.fill();
         ctx.strokeStyle = sel ? 'rgba(12,16,22,.55)' : `rgba(${hue},.85)`;
         ctx.lineWidth = 1.2;
@@ -2355,9 +2472,9 @@ tlCanvas.addEventListener('mousedown', (ev) => {
     return;
   }
 
-  // The minus badge wins over everything: it is small and sits inside the box,
-  // and it stays live outside 变速 mode.
-  {
+  // The minus badge only exists while 变速 is armed: outside it the regions are
+  // a read-only record of the edit, and a stray click must not erase one.
+  if (state.speedMode) {
     const y = ev.clientY - r.top;
     const laneY = 26;
     for (let i = 0; i < state.speeds.length; i++) {
@@ -2386,27 +2503,53 @@ tlCanvas.addEventListener('mousedown', (ev) => {
       }
     }
   }
+  // The edit toggle belongs to 变速 mode as well: unlocking outside it would
+  // leave a region whose edges cannot actually be dragged.
   if (state.speedMode) {
-    // grab the region under the pointer to select it, otherwise start a new one
-    const se = speedEdges(g);
-    for (let i = 0; i < se.length; i++) {
-      if (x >= se[i].a - 4 && x <= se[i].b + 4) {
-        state.speedSel = i;
-        pushUndo();
-        tlDrag = { kind: 'speedEdge', i, which: x - se[i].a < se[i].b - x ? 'a' : 'b' };
-        tlDragAnchor = xToTime(g, x);
+    const y = ev.clientY - r.top;
+    const laneY = 26;
+    for (let i = 0; i < state.speeds.length; i++) {
+      const tog = speedEditSpot(g, i, laneY);
+      if (!tog) continue;
+      if (Math.hypot(x - tog.x, y - tog.y) <= SPEED_DEL_R + 2) {
+        // one at a time: opening another closes the previous
+        state.speedEdit = state.speedEdit === i ? -1 : i;
+        state.speedSel = state.speedEdit;
         syncSpeedControls();
+        drawTimeline();
+        if (state.speedEdit >= 0) {
+          toast('已解锁该区间的边界，拖动两端调整；再次点击锁定', 2400);
+        }
+        return;
+      }
+    }
+  }
+  if (state.speedMode) {
+    // Only the unlocked region answers a boundary grab. Without this the
+    // pointer hit whichever edge was nearest, so touching A moved B.
+    const se = speedEdges(g);
+    if (state.speedEdit >= 0 && se[state.speedEdit]) {
+      const e = se[state.speedEdit];
+      const nearA = Math.abs(x - e.a) <= TRIM_HIT * 1.6;
+      const nearB = Math.abs(x - e.b) <= TRIM_HIT * 1.6;
+      if (nearA || nearB) {
+        pushUndo();
+        tlDrag = { kind: 'speedEdge', i: state.speedEdit, which: nearA ? 'a' : 'b' };
+        tlDragAnchor = xToTime(g, x);
         drawTimeline();
         return;
       }
     }
-    pushUndo();
-    const t = snapTime(xToTime(g, x));
-    state.speeds.push({ a: t, b: t, speed: 2 });
-    state.speedSel = state.speeds.length - 1;
-    tlDrag = { kind: 'speedNew', i: state.speeds.length - 1 };
-    tlDragAnchor = t;
-    drawTimeline();
+    // A press that turns into a drag lays a new region; a press that never
+    // moves just selects the one under the pointer, so its factor can be read
+    // and changed without accidentally stacking an empty region on top.
+    const hit = se.findIndex((e) => x >= e.a - 4 && x <= e.b + 4);
+    tlDrag = {
+      kind: 'speedPress',
+      i: hit,
+      anchorX: x,
+      anchorT: snapTime(xToTime(g, x)),
+    };
     return;
   }
   if (state.trimMode) {
@@ -2454,20 +2597,8 @@ tlCanvas.addEventListener('wheel', (ev) => {
 tlCanvas.addEventListener('dblclick', (ev) => {
   const r = tlCanvas.getBoundingClientRect();
   const t = xToTime(tlGeom(), ev.clientX - r.left);
-  // in 变速 mode a double-click removes the speed region under the pointer
-  if (state.speedMode) {
-    const vi = state.speeds.findIndex((x) => t >= x.a && t <= x.b);
-    if (vi < 0) return;
-    pushUndo();
-    state.speeds.splice(vi, 1);
-    state.speedSel = -1;
-    normalizeSpeeds();
-    syncSpeedControls();
-    drawTimeline();
-    drawLeft();
-    markTrimDirty();
-    return;
-  }
+  // Speed regions are removed only by their own minus badge. A double-click
+  // there was too easy to trigger by accident while scrubbing.
   // Removing a kept range is an edit to the trim, so it too belongs to 裁切 mode.
   if (!state.trimMode) return;
   const i = state.trims.findIndex((x) => t >= x.a && t <= x.b);
@@ -2513,6 +2644,17 @@ window.addEventListener('mousemove', (ev) => {
     return;
   }
 
+  // A pending press becomes a new region only once the pointer has actually
+  // travelled; below the threshold it is still a click on whatever it was over.
+  if (tlDrag.kind === 'speedPress') {
+    if (Math.abs(x - tlDrag.anchorX) < 3) return;   // still a click so far
+    pushUndo();
+    const t0 = tlDrag.anchorT;
+    state.speeds.push({ a: t0, b: t0, speed: 2 });
+    state.speedSel = state.speeds.length - 1;
+    tlDrag = { kind: 'speedNew', i: state.speeds.length - 1 };
+    tlDragAnchor = t0;
+  }
   if (tlDrag.kind === 'speedNew' || tlDrag.kind === 'speedEdge') {
     const region = state.speeds[tlDrag.i];
     if (!region) return;
@@ -2562,6 +2704,16 @@ window.addEventListener('mouseup', () => {
     drawTimeline();
     drawLeft();
     markTrimDirty();
+  } else if (tlDrag && tlDrag.kind === 'speedPress') {
+    // Never moved: this was a click, so select the region it landed on, or
+    // move the playhead when it landed on empty lane.
+    if (tlDrag.i >= 0) {
+      state.speedSel = tlDrag.i;
+      syncSpeedControls();
+      drawTimeline();
+    } else {
+      seekToTime(tlDrag.anchorT);
+    }
   } else if (tlDrag && tlDrag.kind === 'speedNew') {
     const fps = state.bake ? state.bake.fps : 30;
     const region = state.speeds[tlDrag.i];
@@ -2572,6 +2724,8 @@ window.addEventListener('mouseup', () => {
     drawLeft();
     markTrimDirty();
   } else if (tlDrag && tlDrag.kind === 'speedEdge') {
+    // Stays unlocked: adjusting a region is usually several drags, and locking
+    // after each one made the user hunt for the badge again every time.
     normalizeSpeeds();
     syncSpeedControls();
     drawTimeline();
@@ -2859,6 +3013,14 @@ document.addEventListener('keydown', (e) => {
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (t && t.isContentEditable)) return;
   const rec = document.getElementById('stageRecord');
   if (rec && !rec.classList.contains('is-hidden')) return;
+
+  // Escape closes an open region edit, the same as clicking the lock again.
+  if (e.key === 'Escape' && state.speedEdit >= 0) {
+    state.speedEdit = -1;
+    syncSpeedControls();
+    drawTimeline();
+    return;
+  }
 
   const mod = e.ctrlKey || e.metaKey;
   if (mod && e.key.toLowerCase() === 'z') {

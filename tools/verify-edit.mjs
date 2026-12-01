@@ -2,6 +2,166 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
+// Pure checks for framing and saving, without connecting to a user's app.
+// node tools/verify-edit.mjs --aspect-selftest
+if (process.argv[2] === '--aspect-selftest') {
+  const { default: assert } = await import('node:assert/strict');
+  const { default: vm } = await import('node:vm');
+  const source = fs.readFileSync(new URL('../rust/mc-app/ui/app.js', import.meta.url), 'utf8');
+  const section = (from, to) => {
+    const a = source.indexOf(from), b = source.indexOf(to, a + from.length);
+    assert.ok(a >= 0 && b > a, from);
+    return source.slice(a, b);
+  };
+  const writes = [];
+  let failSave = false;
+  const state = { edit: { aspect: 6, aspect_w: 2.39, aspect_h: 1, width: 1080 },
+    trims: [], speeds: [], kfs: [], clip: { dir: 'take-a' } };
+  const box = { state, toast: () => {}, setTimeout: () => 1, clearTimeout: () => {},
+    invoke: async (cmd, args) => {
+      assert.equal(cmd, 'save_edit');
+      if (failSave) throw new Error('disk unavailable');
+      writes.push({ ...args });
+    } };
+  vm.createContext(box);
+  vm.runInContext(section('const ASPECTS =', '/* ---------------- utils'), box);
+  vm.runInContext(section('function editText(', 'function fmtRecTime('), box);
+  vm.runInContext(section('let saveEditTimer =', 'function scheduleRebake('), box);
+  vm.runInContext(section('function canRestoreEdit(', '// Puts a clip'), box);
+  const size = (e) => Array.from(box.outputSize(e));
+  for (const [w, h, height] of [[5, 4, 864], [4, 5, 1350], [2.39, 1, 452], [32, 18, 608]]) {
+    assert.deepEqual(size({ ...state.edit, aspect_w: w, aspect_h: h }), [1080, height]);
+  }
+  const old = [608, 1920, 1080, 810, 462, 720];
+  old.forEach((h, aspect) => assert.deepEqual(size({ ...state.edit, aspect }), [1080, h]));
+  for (const [w, h] of [[0, 1], [-1, 1], [NaN, 1], [1, Infinity], [1e300, 1e-300], [1, 10000]]) {
+    assert.throws(() => size({ ...state.edit, aspect_w: w, aspect_h: h }));
+  }
+  assert.throws(() => size({ ...state.edit, width: 8193 }));
+  assert.throws(() => size({ ...state.edit, width: 4098, aspect_w: 1, aspect_h: 1 }));
+  assert.match(box.editText(), /aspect_custom 2\.39 1\n/);
+
+  box.scheduleSaveEdit();
+  state.clip = { dir: 'take-b' };
+  state.edit.aspect_w = 5;
+  await box.flushSaveEdit();
+  assert.equal(writes[0].dir, 'take-a');
+  assert.match(writes[0].text, /aspect_custom 2\.39 1\n/);
+  failSave = true;
+  box.scheduleSaveEdit();
+  await assert.rejects(box.flushSaveEdit());
+  failSave = false;
+  await box.flushSaveEdit();
+  assert.equal(writes[1].dir, 'take-b');
+  assert.match(writes[1].text, /aspect_custom 5 1\n/);
+  state.recording = true;
+  assert.equal(box.canRestoreEdit(JSON.stringify({ edit: { ...state.edit, aspect_w: 2 } })), false);
+  assert.equal(box.canRestoreEdit(JSON.stringify({ edit: state.edit })), true);
+
+  // Exercise the actual group handlers with only the DOM methods they use.
+  // This tests commits and focus transitions without a browser or screen capture.
+  const element = () => ({
+    children: [], dataset: {}, isConnected: true, _value: '', textContent: '',
+    get value() { return this._value; },
+    set value(v) { this._value = String(v); },
+    appendChild(el) { this.children.push(el); },
+    append(...els) { this.children.push(...els); },
+    setAttribute() {}, removeAttribute() {},
+    contains(el) { return this === el || this.children.some((child) => child.contains(el)); },
+  });
+  const timers = [];
+  let changes = 0, undos = 0;
+  box.document = { createElement: element, activeElement: null };
+  box.setTimeout = (fn) => { timers.push(fn); return timers.length; };
+  box.pushUndo = () => { undos++; };
+  box.onParamChanged = () => { changes++; };
+  vm.runInContext(section('function buildAspectFields(', 'function commitAspectDrafts('), box);
+  state.recording = false;
+  const wrap = element();
+  box.buildAspectFields(wrap);
+  const group = wrap.children[0], error = wrap.children[1];
+  const [w, h] = group.children.map((label) => label.children[0]);
+  const key = (value) => group.onkeydown({ key: value, stopPropagation() {}, preventDefault() {} });
+  w.value = '5'; h.value = '4'; group.oninput();
+  box.document.activeElement = h;
+  group.onfocusout(); timers.shift()();
+  assert.equal(changes, 0, 'moving between the pair must keep the draft');
+  key('Enter');
+  assert.equal(changes, 1); assert.equal(undos, 1);
+  assert.equal(state.edit.aspect_h, 4);
+  w.value = '0'; group.oninput(); key('Enter');
+  assert.ok(error.textContent); assert.equal(changes, 1);
+  key('Escape'); assert.equal(Number(w.value), 5); assert.equal(error.textContent, '');
+  w.value = '2.39'; h.value = '1'; group.oninput();
+  box.document.activeElement = null;
+  group.onfocusout(); timers.shift()();
+  assert.equal(changes, 2); assert.equal(state.edit.aspect_w, 2.39);
+  state.recording = true;
+  w.value = '3'; group.oninput(); key('Enter');
+  assert.equal(changes, 2); assert.equal(Number(w.value), 2.39);
+
+  vm.runInContext(section('async function refreshProxySegments(', '// Marks the baked segments'), box);
+  state.recording = false;
+  box.outputFps = () => 30;
+  box.$ = () => ({ classList: { remove() {} } });
+  box.invoke = async () => [{ path: 'old.mp4' }, { path: 'current.mp4' }];
+  state.proxyManifest = { edit: box.editText(), fps: 30, paths: ['current.mp4'] };
+  await box.refreshProxySegments();
+  assert.equal(state.proxySegs.length, 1);
+  assert.equal(state.proxySegs[0].path, 'current.mp4');
+  state.edit.aspect_w = 5;
+  await box.refreshProxySegments();
+  assert.equal(state.proxyReady, false, 'a previous aspect must not be replayed');
+
+  const bakes = [];
+  box.invoke = (cmd, args) => {
+    assert.equal(cmd, 'api_bake');
+    return new Promise((resolve) => bakes.push({ args, resolve }));
+  };
+  vm.runInContext(section('async function rebake(', 'async function fetchStill('), box);
+  const oldBake = box.rebake();
+  state.edit.aspect_w = 2.39;
+  const newBake = box.rebake();
+  bakes[1].resolve({ aspect: '2.39:1' });
+  assert.equal(await newBake, true);
+  bakes[0].resolve({ aspect: '5:1' });
+  assert.equal(await oldBake, false);
+  assert.equal(state.bake.aspect, '2.39:1', 'late results must not replace the current aspect');
+  const otherClipBake = box.rebake();
+  state.clip = { dir: 'take-c' };
+  bakes[2].resolve({ aspect: 'another clip' });
+  assert.equal(await otherClipBake, false);
+  assert.equal(state.bake.aspect, '2.39:1');
+
+  let loaded;
+  const video = { readyState: 0, addEventListener(event, fn) { if (event === 'loadedmetadata') loaded = fn; } };
+  const seg = { path: 'old-aspect.mp4' }, shown = [], removed = [];
+  box.loadSegmentInto = () => video;
+  box.segmentAt = () => seg;
+  box.showProxyElement = (which, show) => { shown.push([which, show]); };
+  box.localStorage = { removeItem: (key) => removed.push(key) };
+  state.proxyActive = 'a';
+  state.proxySegs = [seg];
+  state.proxyManifest = { edit: box.editText(), fps: 30, paths: [seg.path] };
+  vm.runInContext(section('function invalidateProxy(', '// Which baked segment'), box);
+  vm.runInContext(section('async function syncProxyTo(', '// How much of the timeline'), box);
+  const proxyLoad = box.syncProxyTo(0);
+  box.invalidateProxy();
+  loaded();
+  assert.equal(await proxyLoad, false);
+  assert.equal(state.proxySeg, null);
+  assert.equal(state.proxyManifest, null);
+  assert.deepEqual(removed, ['mc.proxy.v2.take-c']);
+  assert.ok(shown.every(([, show]) => !show), 'late metadata must not show an invalidated proxy');
+  state.proxySegs = [seg];
+  const currentProxyLoad = box.syncProxyTo(0);
+  loaded();
+  assert.equal(await currentProxyLoad, true);
+  assert.equal(state.proxySeg, seg, 'a current proxy still loads');
+  console.log('PASS: aspect inputs, bounds, presets, save/retry, recording locks, stale proxy and late async result rejection');
+  process.exit(0);
+}
+
 const port = process.argv[2] || '9222';
 const outDir = process.argv[3] || 'shots';
 const base = `http://127.0.0.1:${port}`;
@@ -211,7 +371,8 @@ const rect = (cdp, id) => cdp.eval(`(() => { const r = document.getElementById('
     const r = await window.__TAURI__.core.invoke('export', { dir: window.__mc.clip.dir, edit: (() => {
       const e = window.__mc.edit;
       const lines = ['zoom '+e.zoom,'expand '+e.expand,'threshold '+e.threshold,'smooth '+e.smooth,
-                     'resp '+e.resp,'follow '+e.follow,'look '+e.look,'aspect '+e.aspect,'width '+e.width];
+                     'resp '+e.resp,'follow '+e.follow,'look '+e.look,'aspect '+e.aspect,
+                     'aspect_custom '+e.aspect_w+' '+e.aspect_h,'width '+e.width];
       for (const t of window.__mc.trims) lines.push('trim '+t.a.toFixed(3)+' '+t.b.toFixed(3));
       return lines.join('\\n');
     })(), out: '', format: 'mp4_h264', quality: 18, width: 0, fps: 0 });

@@ -218,6 +218,7 @@ fn now_stamp() -> String {
 
 fn meta_json(cfg: &RecorderConfig, duration: f64, frames: i64, dropped: u32) -> String {
     let s = &cfg.settings;
+    let (out_w, out_h) = s.output_size().expect("validated recorder dimensions");
     format!(
         concat!(
             "{{\n",
@@ -227,6 +228,8 @@ fn meta_json(cfg: &RecorderConfig, duration: f64, frames: i64, dropped: u32) -> 
             "  \"outWidth\": {},\n",
             "  \"outHeight\": {},\n",
             "  \"aspectIdx\": {},\n",
+            "  \"aspectWidth\": {},\n",
+            "  \"aspectHeight\": {},\n",
             "  \"zoom\": {:.4},\n",
             "  \"speedExpand\": {:.4},\n",
             "  \"speedThreshold\": {:.1},\n",
@@ -250,9 +253,11 @@ fn meta_json(cfg: &RecorderConfig, duration: f64, frames: i64, dropped: u32) -> 
         cfg.mon.w,
         cfg.mon.h,
         s.fps,
-        s.out_width,
-        s.out_height(),
+        out_w,
+        out_h,
         s.aspect_idx,
+        s.custom_aspect[0],
+        s.custom_aspect[1],
         s.zoom,
         s.speed_expand,
         s.speed_threshold,
@@ -305,6 +310,7 @@ fn buttons() -> u32 {
 
 impl Recorder {
     pub fn start(cfg: RecorderConfig, ffmpeg: PathBuf) -> Result<Self, String> {
+        cfg.settings.output_size()?;
         let cap = if cfg.synthetic {
             Capture::open_synthetic(cfg.mon)?
         } else {
@@ -373,8 +379,7 @@ fn run(
 ) -> Result<RecSummary, String> {
     let s = cfg.settings.clone();
     let fps = s.fps.max(5);
-    let out_w = (s.out_width & !1).max(16);
-    let out_h = s.out_height().max(16);
+    let (out_w, out_h) = s.output_size()?;
     let mon = cfg.mon;
     {
         // Say it out loud: on a small screen the requested zoom is not what the

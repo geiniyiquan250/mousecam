@@ -108,10 +108,10 @@ async fn export_cancel() {
 }
 
 #[tauri::command]
-async fn viewport_fit(edit: String, monitor: Option<i32>) -> mc_api::FitDto {
+async fn viewport_fit(edit: String, monitor: Option<i32>) -> Result<mc_api::FitDto, String> {
     tauri::async_runtime::spawn_blocking(move || mc_api::viewport_fit(edit, monitor))
         .await
-        .unwrap_or_else(|_| mc_api::viewport_fit(String::new(), None))
+        .map_err(|e| format!("viewport_fit thread: {e}"))?
 }
 
 #[tauri::command]
@@ -207,7 +207,7 @@ async fn preview_stop() -> Result<(), String> {
 async fn preview_set_params(edit: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || mc_api::preview_set_params(edit))
         .await
-        .map_err(|e| format!("preview_set_params thread: {e}"))
+        .map_err(|e| format!("preview_set_params thread: {e}"))?
 }
 
 #[tauri::command]

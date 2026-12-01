@@ -84,6 +84,8 @@ fn dispatch(name: &str, args: &serde_json::Value) -> Result<serde_json::Value, S
     match name {
         "list_clips" => Ok(s!(mc_api::list_clips())),
         "open_clip" => Ok(s!(mc_api::open_clip(get_str(args, "dir"))?)),
+        "load_edit" => Ok(s!(mc_api::load_edit(get_str(args, "dir"))?)),
+        "save_edit" => Ok(s!(mc_api::save_edit(get_str(args, "dir"), get_str(args, "text"))?)),
         "api_bake" => Ok(s!(mc_api::api_bake(get_str(args, "dir"), get_str(args, "edit"))?)),
         "track_points" => Ok(s!(mc_api::track_points(get_str(args, "dir"))?)),
         "still" => Ok(s!(mc_api::still(
@@ -93,7 +95,13 @@ fn dispatch(name: &str, args: &serde_json::Value) -> Result<serde_json::Value, S
             get_u32(args, "maxW", 900),
             get_str(args, "kind"),
         )?)),
-        "record_start" => Ok(s!(mc_api::record_start(get_str(args, "edit"), get_opt_i32(args, "monitor"), args.get("hw").and_then(|v| v.as_bool()))?)),
+        "record_start" => Ok(s!(mc_api::record_start(
+            get_str(args, "edit"), get_opt_i32(args, "monitor"),
+            args.get("hw").and_then(|v| v.as_bool()),
+            args.get("audioSystem").and_then(|v| v.as_bool()),
+            args.get("audioMic").and_then(|v| v.as_bool()),
+            get_opt_i32(args, "fps"), args.get("synthetic").and_then(|v| v.as_bool()),
+        )?)),
         "record_stop" => Ok(s!(mc_api::record_stop()?)),
         "record_status" => Ok(s!(mc_api::record_status())),
         "render_proxy" => Ok(s!(mc_api::render_proxy(
@@ -103,7 +111,8 @@ fn dispatch(name: &str, args: &serde_json::Value) -> Result<serde_json::Value, S
         )?)),
         "preview_start" => Ok(s!(mc_api::preview_start(get_str(args, "edit"), get_opt_i32(args, "monitor"))?)),
         "preview_stop" => { mc_api::preview_stop(); Ok(serde_json::json!(null)) }
-        "preview_set_params" => { mc_api::preview_set_params(get_str(args, "edit")); Ok(serde_json::json!(null)) }
+        "preview_set_params" => { mc_api::preview_set_params(get_str(args, "edit"))?; Ok(serde_json::json!(null)) }
+        "viewport_fit" => Ok(s!(mc_api::viewport_fit(get_str(args, "edit"), get_opt_i32(args, "monitor"))?)),
         "preview_frame" => Ok(s!(mc_api::preview_frame()?)),
         "list_monitors" => Ok(s!(mc_api::list_monitors())),
         "hud_set" => { mc_api::hud_set(args.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true)); Ok(serde_json::json!(null)) }

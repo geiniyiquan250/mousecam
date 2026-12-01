@@ -203,6 +203,10 @@ pub fn load_clip(dir: &Path) -> Result<ClipInfo, String> {
 pub fn settings_from_meta(dir: &Path) -> Result<Settings, String> {
     let meta = std::fs::read_to_string(dir.join("meta.json"))
         .map_err(|e| format!("读取 meta.json 失败: {e}"))?;
+    settings_from_meta_text(&meta)
+}
+
+fn settings_from_meta_text(meta: &str) -> Result<Settings, String> {
     let mut s = Settings::default();
     s.fps = json_i32(&meta, "fps", 30).max(5);
     s.out_width = json_i32(&meta, "outWidth", 1280).max(16);
@@ -214,8 +218,18 @@ pub fn settings_from_meta(dir: &Path) -> Result<Settings, String> {
             json_i32(&meta, "outHeight", 720),
         ),
     ) as usize;
-    if s.aspect_idx >= crate::settings::ASPECTS.len() {
+    if s.aspect_idx > crate::settings::CUSTOM_ASPECT {
         s.aspect_idx = 0;
+    }
+    let pair = [json_num(meta, "aspectWidth"), json_num(meta, "aspectHeight")];
+    if let [Some(w), Some(h)] = pair {
+        if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 {
+            s.custom_aspect = [w, h];
+        } else if s.aspect_idx == crate::settings::CUSTOM_ASPECT {
+            return Err("meta.json 的自定义比例无效".into());
+        }
+    } else if s.aspect_idx == crate::settings::CUSTOM_ASPECT {
+        return Err("meta.json 的自定义比例缺少宽或高".into());
     }
     s.zoom = json_num(&meta, "zoom").unwrap_or(1.0) as f32;
     s.speed_expand = json_num(&meta, "speedExpand").unwrap_or(1.5) as f32;
@@ -235,6 +249,7 @@ pub fn settings_from_meta(dir: &Path) -> Result<Settings, String> {
     if let Some(v) = json_num(&meta, "clickRing") {
         s.click_ring = v != 0.0;
     }
+    s.output_size()?;
     Ok(s)
 }
 
@@ -286,6 +301,28 @@ pub fn json_f64(text: &str, key: &str, dflt: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::meta_has_pointer;
+
+    #[test]
+    fn custom_meta_round_trip_and_old_presets() {
+        for pair in [[2.39, 1.0], [32.0, 18.0], [2.39e-12, 1e-12]] {
+            let meta = format!(r#"{{"aspectIdx":6,"outWidth":1080,"aspectWidth":{},"aspectHeight":{}}}"#,
+                pair[0], pair[1]);
+            let s = super::settings_from_meta_text(&meta).unwrap();
+            assert_eq!(s.aspect_idx, crate::settings::CUSTOM_ASPECT);
+            assert_eq!(s.custom_aspect, pair);
+        }
+        for meta in [r#"{"aspectIdx":6}"#, r#"{"aspectIdx":6,"aspectWidth":5}"#,
+            r#"{"aspectIdx":6,"aspectWidth":5,"aspectHeight":0}"#,
+            r#"{"aspectIdx":6,"aspectWidth":1e300,"aspectHeight":1e-300}"#]
+        {
+            assert!(super::settings_from_meta_text(meta).is_err(), "{meta}");
+        }
+        let old = super::settings_from_meta_text(r#"{"outWidth":1080,"outHeight":1080}"#).unwrap();
+        assert_eq!(old.aspect_idx, 2);
+        let preset = super::settings_from_meta_text(r#"{"aspectIdx":0,"aspectWidth":0}"#).unwrap();
+        assert_eq!(preset.aspect_idx, 0);
+        assert_eq!(preset.custom_aspect, [16.0, 9.0]);
+    }
 
     #[test]
     fn detects_pointer_recorded_into_master() {

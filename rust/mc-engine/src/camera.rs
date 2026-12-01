@@ -2,7 +2,7 @@
 //! speed-driven viewport expansion. Ported 1:1 from the C++ reference so the
 //! rendered result matches frame for frame.
 
-use crate::settings::{aspect_value, Settings};
+use crate::settings::Settings;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Vec2 {
@@ -68,7 +68,7 @@ pub struct CamSnapshot {
 pub fn requested_viewport(s: &Settings) -> (f32, f32) {
     let out_w = s.out_width as f32;
     let src_w = out_w / s.zoom.clamp(0.1, 8.0);
-    let aspect = aspect_value(s.aspect_idx);
+    let aspect = s.aspect_value();
     (src_w, src_w / aspect)
 }
 
@@ -297,7 +297,7 @@ impl Camera {
 
         let out_w = s.out_width as f32;
         let mut src_w = out_w / s.zoom.clamp(0.1, 8.0);
-        let aspect = aspect_value(s.aspect_idx);
+        let aspect = s.aspect_value();
         let mut src_h = src_w / aspect;
 
         let grow = 1.0 + (s.speed_expand.clamp(1.0, 4.0) - 1.0) * self.expand;

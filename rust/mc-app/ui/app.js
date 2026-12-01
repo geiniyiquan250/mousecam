@@ -94,6 +94,8 @@ const state = {
     cs: 60,
     clk: 1,
     aspect: 0,
+    aspect_w: 16,
+    aspect_h: 9,
     width: 1080,
   },
   stillInFlight: false,
@@ -130,6 +132,7 @@ const state = {
   // proxy is built around the playhead rather than end to end, so only part of
   // a long take is normally ready.
   proxySegs: [],
+  proxyManifest: null,
   proxySeg: null,       // the segment the active element is playing
   proxyActive: 'a',     // which <video> is showing: 'a' or 'b'
   proxyBaking: null,    // {from, to} while a segment is being rendered
@@ -160,6 +163,12 @@ function loadSavedParams() {
       if (typeof e[k] === 'number' && Number.isFinite(e[k])) state.edit[k] = e[k];
     }
   }
+  try {
+    outputSize(state.edit);
+  } catch (e) {
+    for (const k of ['aspect', 'aspect_w', 'aspect_h', 'width']) state.edit[k] = DEFAULTS[k];
+    toast('已忽略无效的画面比例记忆：' + e.message, 4000);
+  }
 }
 
 function saveParams() {
@@ -176,6 +185,33 @@ const ASPECTS = [
   ['21:9', 21 / 9],
   ['3:2', 3 / 2],
 ];
+const CUSTOM_ASPECT = ASPECTS.length;
+
+function outputSize(e, width = e.width) {
+  if (!Number.isInteger(e.aspect) || e.aspect < 0 || e.aspect > CUSTOM_ASPECT) {
+    throw new Error('未知画面比例');
+  }
+  let h;
+  if (e.aspect === CUSTOM_ASPECT) {
+    if (![e.aspect_w, e.aspect_h].every((v) => Number.isFinite(v) && v > 0)) {
+      throw new Error('比例的宽和高必须是正数');
+    }
+    const ratio = e.aspect_w / e.aspect_h;
+    if (!Number.isFinite(ratio) || !Number.isFinite(Math.fround(ratio)) || Math.fround(ratio) <= 0) {
+      throw new Error('自定义比例超出支持范围');
+    }
+    h = Math.round(width / ratio);
+  } else {
+    h = Math.round(Math.fround(Math.fround(width) / Math.fround(ASPECTS[e.aspect][1])));
+  }
+  if (!Number.isInteger(width) || width < 16 || width > 8192 || !Number.isFinite(h) || h < 16 || h > 8192) {
+    throw new Error('输出宽高须在 16～8192 像素之间，请调整宽度或比例');
+  }
+  const w = width & ~1;
+  h &= ~1;
+  if (w * h > 16777216) throw new Error('输出总像素不能超过 16,777,216，请减小宽度或调整比例');
+  return [w, h];
+}
 
 /* ---------------- utils ---------------- */
 function tc(t) {
@@ -207,6 +243,7 @@ function editText() {
     `cs ${e.cs}`,
     `clk ${e.clk ? 1 : 0}`,
     `aspect ${e.aspect}`,
+    `aspect_custom ${e.aspect_w} ${e.aspect_h}`,
     `width ${e.width}`,
   ];
   for (const t of state.trims) lines.push(`trim ${t.a.toFixed(3)} ${t.b.toFixed(3)}`);
@@ -223,6 +260,8 @@ function fmtRecTime(sec) {
 
 function setRecording(on) {
   state.recording = on;
+  syncAspectControls();
+  $('clipSel').disabled = on || !!state.clipLoading;
   const orb = $('recOrb');
   orb.classList.toggle('is-recording', on);
   $('recTime').classList.toggle('is-recording-time', on);
@@ -293,9 +332,10 @@ async function restoreHudAfterRecording() {
 }
 
 async function toggleRecord() {
-  if (state.proxyBusy) return;
+  if (state.proxyBusy || state.clipLoading) return;
   state.lastToggle = Date.now();
   if (!state.recording) {
+    if (!commitAspectDrafts()) return;
     try {
       await restoreHudAfterRecording();
       $('recWarn').textContent = '';
@@ -527,17 +567,7 @@ $('hudToggle').onclick = async () => {
   }
 };
 
-$('recReset').onclick = async () => {
-  state.edit = { ...DEFAULTS };
-  buildParams('paramsGrid');
-  buildParams('recParamsGrid');
-  if (state.recPreviewOn) {
-    invoke('preview_set_params', { edit: editText() }).catch(() => {});
-  }
-  await rebake();
-  drawLeft();
-  scheduleStill();
-};
+$('recReset').onclick = resetParams;
 
 function fitInside(cw, ch, iw, ih) {
   let w = cw, h = w * (ih / iw);
@@ -701,6 +731,7 @@ function moveGlider(btn) {
 
 document.querySelectorAll('.tab').forEach((btn) => {
   btn.onclick = () => {
+    if (!commitAspectDrafts()) return;
     document.querySelectorAll('.tab').forEach((b) => b.classList.remove('is-active'));
     btn.classList.add('is-active');
     moveGlider(btn);
@@ -716,7 +747,7 @@ document.querySelectorAll('.tab').forEach((btn) => {
 const PARAMS = [
   { key: 'zoom', label: '视口缩放', min: 0.5, max: 3, step: 0.01, fmt: (v) => v.toFixed(2) + '×' },
   { key: 'width', label: '宽度', type: 'select', options: [[854, '854'], [1080, '1080'], [1280, '1280'], [1440, '1440'], [1920, '1920']] },
-  { key: 'aspect', label: '画面比例', type: 'select', options: ASPECTS.map((a, i) => [i, a[0]]) },
+  { key: 'aspect', label: '画面比例', type: 'select', options: [...ASPECTS.map((a, i) => [i, a[0]]), [CUSTOM_ASPECT, '自定义']] },
   { key: 'expand', label: '快移放大', min: 1, max: 3, step: 0.05, fmt: (v) => v.toFixed(2) + '×' },
   { key: 'threshold', label: '触发阈值', min: 200, max: 6000, step: 50, fmt: (v) => Math.round(v) + ' px/s' },
   { key: 'smooth', label: '平滑系数', min: 0, max: 100, step: 1, fmt: (v) => Math.round(v) },
@@ -728,6 +759,111 @@ const PARAMS = [
   { key: 'clk', label: '点击强调', type: 'check' },
 ];
 
+function buildAspectFields(wrap) {
+  const group = document.createElement('div');
+  group.className = 'aspect-custom';
+  const inputs = ['aspect_w', 'aspect_h'].map((key, i) => {
+    const label = document.createElement('label');
+    label.textContent = i === 0 ? '宽' : '高';
+    const input = document.createElement('input');
+    input.type = 'number';
+    input.step = 'any';
+    input.min = '0';
+    input.required = true;
+    input.dataset.aspectPart = key;
+    input.setAttribute('aria-label', i === 0 ? '自定义比例宽' : '自定义比例高');
+    label.appendChild(input);
+    group.appendChild(label);
+    return input;
+  });
+  const error = document.createElement('span');
+  error.className = 'aspect-error';
+  error.setAttribute('role', 'alert');
+  const reset = () => {
+    inputs.forEach((el) => {
+      el.value = state.edit[el.dataset.aspectPart];
+      el.removeAttribute('aria-invalid');
+    });
+    delete group.dataset.dirty;
+    error.textContent = '';
+  };
+  group.commit = () => {
+    if (!group.isConnected || !group.dataset.dirty) return true;
+    if (state.edit.aspect !== CUSTOM_ASPECT || state.recording || state.clipLoading) {
+      reset();
+      return true;
+    }
+    const next = { ...state.edit };
+    inputs.forEach((el) => { next[el.dataset.aspectPart] = el.value.trim() ? Number(el.value) : NaN; });
+    try {
+      outputSize(next);
+    } catch (e) {
+      error.textContent = e.message;
+      inputs.forEach((el) => el.setAttribute('aria-invalid', 'true'));
+      return false;
+    }
+    const changed = next.aspect_w !== state.edit.aspect_w || next.aspect_h !== state.edit.aspect_h;
+    if (changed) {
+      pushUndo();
+      Object.assign(state.edit, next);
+    }
+    reset();
+    if (changed) onParamChanged();
+    return true;
+  };
+  group.oninput = () => { group.dataset.dirty = '1'; error.textContent = ''; };
+  group.onkeydown = (e) => {
+    e.stopPropagation();
+    if (e.key === 'Enter') { e.preventDefault(); group.commit(); }
+    if (e.key === 'Escape') { e.preventDefault(); reset(); }
+  };
+  group.onfocusout = () => setTimeout(() => {
+    if (!group.contains(document.activeElement)) group.commit();
+  }, 0);
+  group.reset = reset;
+  reset();
+  wrap.append(group, error);
+  const size = document.createElement('span');
+  size.className = 'aspect-size';
+  wrap.appendChild(size);
+}
+
+function commitAspectDrafts() {
+  return [...document.querySelectorAll('.aspect-custom')].every((group) => group.commit());
+}
+
+function syncAspectControls() {
+  const locked = state.recording || !!state.clipLoading;
+  for (const id of ['paramsGrid', 'recParamsGrid']) {
+    const grid = $(id);
+    grid.inert = !!state.clipLoading;
+    for (const key of ['width', 'aspect']) {
+      const sel = grid.querySelector(`[data-param="${key}"] select`);
+      if (sel) { sel.value = state.edit[key]; sel.disabled = locked; }
+    }
+    const group = grid.querySelector('.aspect-custom');
+    if (group) {
+      group.classList.toggle('is-hidden', state.edit.aspect !== CUSTOM_ASPECT);
+      if (!group.dataset.dirty || state.edit.aspect !== CUSTOM_ASPECT || locked) group.reset();
+      group.querySelectorAll('input').forEach((el) => { el.disabled = locked; });
+    }
+    const size = grid.querySelector('.aspect-size');
+    if (size) {
+      try { size.textContent = '输出 ' + outputSize(state.edit).join(' × ') + (state.recording ? ' · 录制中尺寸固定' : ' px'); }
+      catch (e) { size.textContent = e.message; }
+    }
+  }
+  for (const id of ['btnReset', 'recReset']) $(id).disabled = locked;
+}
+
+function resetParams() {
+  if (state.recording || state.clipLoading) return;
+  pushUndo();
+  state.edit = { ...DEFAULTS };
+  buildParams('paramsGrid');
+  buildParams('recParamsGrid');
+  onParamChanged();
+}
 
 function buildParams(target) {
   const grid = $(target || 'paramsGrid');
@@ -735,6 +871,7 @@ function buildParams(target) {
   for (const p of PARAMS) {
     const row = document.createElement('div');
     row.className = 'row';
+    row.dataset.param = p.key;
     const lab = document.createElement('span');
     lab.className = 'row-label';
     lab.textContent = p.label;
@@ -763,14 +900,29 @@ function buildParams(target) {
         o.textContent = t;
         sel.appendChild(o);
       }
+      if (p.key === 'width' && !p.options.some(([v]) => v === state.edit.width)) {
+        const current = document.createElement('option');
+        current.value = state.edit.width;
+        current.textContent = String(state.edit.width);
+        sel.appendChild(current);
+      }
       sel.value = state.edit[p.key];
       sel.onchange = () => {
-        state.edit[p.key] = Number(sel.value);
+        if (state.recording || state.clipLoading) { syncAspectControls(); return; }
+        const next = { ...state.edit, [p.key]: Number(sel.value) };
+        try { outputSize(next); }
+        catch (e) { sel.value = state.edit[p.key]; toast(e.message, 4000); return; }
+        pushUndo();
+        Object.assign(state.edit, next);
         onParamChanged();
       };
       const wrap = document.createElement('div');
       wrap.style.gridColumn = 'span 2';
       wrap.appendChild(sel);
+      if (p.key === 'aspect') {
+        row.classList.add('row-aspect');
+        buildAspectFields(wrap);
+      }
       row.appendChild(wrap);
     } else {
       const inp = document.createElement('input');
@@ -852,6 +1004,7 @@ function buildParams(target) {
     }
     grid.appendChild(row);
   }
+  syncAspectControls();
 }
 
 // ---------- undo / redo ----------
@@ -890,14 +1043,26 @@ function undo() {
     toast('没有可撤销的操作');
     return;
   }
+  if (!canRestoreEdit(state.undoStack[state.undoStack.length - 1])) return;
   state.redoStack.push(editState());
   applyEditState(state.undoStack.pop());
 }
 
 function redo() {
   if (!state.redoStack.length) return;
+  if (!canRestoreEdit(state.redoStack[state.redoStack.length - 1])) return;
   state.undoStack.push(editState());
   applyEditState(state.redoStack.pop());
+}
+
+function canRestoreEdit(json) {
+  if (state.clipLoading) return false;
+  const edit = JSON.parse(json).edit || {};
+  if (state.recording && ['aspect', 'aspect_w', 'aspect_h', 'width'].some((k) => edit[k] !== state.edit[k])) {
+    toast('录制期间不能改变画面尺寸');
+    return false;
+  }
+  return true;
 }
 
 // Puts a clip's stored edit back into the UI. Values come out of the engine
@@ -912,6 +1077,8 @@ function applyLoadedEdit(st) {
     follow: st.follow,
     look: st.look,
     aspect: st.aspect,
+    aspect_w: st.aspect_w ?? DEFAULTS.aspect_w,
+    aspect_h: st.aspect_h ?? DEFAULTS.aspect_h,
     width: st.width,
     dz: st.dz,
     cs: st.cs,
@@ -926,24 +1093,40 @@ function applyLoadedEdit(st) {
   buildParams('paramsGrid');
   buildParams('recParamsGrid');
   saveParams();
+  invoke('preview_set_params', { edit: editText() }).catch((e) => toast('参数同步失败：' + e, 4000));
 }
 
 // ---------- 3. 写回去（防抖，避免拖动时每帧写盘） ----------
 let saveEditTimer = 0;
+let pendingEdit = null;
+let saveEditWork = Promise.resolve();
 function scheduleSaveEdit() {
-  if (!state.clip) return;
+  if (!state.clip || state.clipLoading) return;
   clearTimeout(saveEditTimer);
+  pendingEdit = { dir: state.clip.dir, text: editText() };
   saveEditTimer = setTimeout(() => {
-    if (!state.clip) return;
-    invoke('save_edit', { dir: state.clip.dir, text: editText() }).catch(() => {});
+    flushSaveEdit().catch((e) => toast('保存编辑失败：' + e, 4000));
   }, 500);
 }
 
+function flushSaveEdit() {
+  clearTimeout(saveEditTimer);
+  const edit = pendingEdit;
+  if (edit) {
+    // Serialize writes to edit.mcl.tmp, and retain a failed save for retry.
+    saveEditWork = saveEditWork.catch(() => {}).then(async () => {
+      await invoke('save_edit', edit);
+      if (pendingEdit === edit) pendingEdit = null;
+    });
+  }
+  return saveEditWork;
+}
+
 function scheduleRebake() {
+  invalidateProxy();
   clearTimeout(rebakeTimer);
   rebakeTimer = setTimeout(async () => {
-    await rebake();
-    invalidateProxy();
+    if (!await rebake()) return;
     $('btnProxy').classList.add('is-on');
     drawLeft();
     scheduleStill();
@@ -952,20 +1135,19 @@ function scheduleRebake() {
 
 let rebakeTimer = 0;
 function onParamChanged() {
+  syncAspectControls();
   saveParams();
   scheduleSaveEdit();
   updateFitHint();
+  invalidateProxy();
   clearTimeout(rebakeTimer);
   rebakeTimer = setTimeout(async () => {
-    await rebake();
-    invalidateProxy();
+    if (!await rebake()) return;
     $('btnProxy').classList.add('is-on');
     drawLeft();
     scheduleStill();
   }, 45);
-  if (state.recPreviewOn) {
-    invoke('preview_set_params', { edit: editText() }).catch(() => {});
-  }
+  invoke('preview_set_params', { edit: editText() }).catch((e) => toast('参数同步失败：' + e, 4000));
 }
 
 $('clipSel').onchange = (e) => selectClip(e.target.value);
@@ -1045,16 +1227,10 @@ $('btnSpeedClear').onclick = () => {
   drawLeft();
 };
 
-$('btnReset').onclick = async () => {
-  state.edit = { ...DEFAULTS };
-  buildParams();
-  await rebake();
-  drawLeft();
-  scheduleStill();
-};
+$('btnReset').onclick = resetParams;
 
 $('btnExport').onclick = () => {
-  if (!state.clip) return;
+  if (!state.clip || !commitAspectDrafts()) return;
   $('exportModal').classList.remove('is-hidden');
   $('exHint').textContent = `输出到 ${state.clip.dir}\\export.*`;
 };
@@ -1077,6 +1253,8 @@ $('exStop').onclick = () => {
 
 $('exGo').onclick = async () => {
   if (!state.clip) return;
+  try { outputSize(state.edit, Number($('exWidth').value) || state.edit.width); }
+  catch (e) { toast(e.message, 4000); return; }
   const btn = $('exGo');
   const stopBtn = $('exStop');
   const openedAt = Date.now();
@@ -1147,15 +1325,40 @@ function fillClipSelect() {
 
 async function selectClip(dir) {
   const c = state.clips.find((x) => x.dir === dir);
-  if (!c) return;
+  if (!c || state.clipLoading || state.recording || !commitAspectDrafts()) {
+    $('clipSel').value = state.clip ? state.clip.dir : '';
+    return false;
+  }
+  state.clipLoading = true;
+  $('clipSel').disabled = true;
+  syncAspectControls();
+  let track, st;
+  try {
+    await flushSaveEdit();
+    [track, st] = await Promise.all([
+      invoke('track_points', { dir: c.dir }),
+      invoke('load_edit', { dir: c.dir }),
+    ]);
+    outputSize({ ...DEFAULTS, ...st });
+  } catch (e) {
+    toast('读取素材参数失败：' + e, 5000);
+    $('clipSel').value = state.clip ? state.clip.dir : '';
+    return false;
+  } finally {
+    state.clipLoading = false;
+    $('clipSel').disabled = state.recording;
+    syncAspectControls();
+  }
+  clearTimeout(rebakeTimer);
   state.clip = c;
+  $('clipSel').value = c.dir;
   state.frame = 0;
   state.viewImg = null;
   state.cropImg = null;
   clearStillCache();
   $('monInfo').textContent = `${c.mon_w}×${c.mon_h} · ${c.fps}fps`;
   $('tcTotal').textContent = tc(c.duration);
-  state.track = await invoke('track_points', { dir: c.dir });
+  state.track = track;
   // press moments, for snapping cuts onto them
   {
     const clicks = [];
@@ -1170,6 +1373,8 @@ async function selectClip(dir) {
   state.tlPan = null;
   state.proxyReady = false;
   state.proxyStale = false;
+  try { state.proxyManifest = JSON.parse(localStorage.getItem('mc.proxy.v2.' + c.dir) || 'null'); }
+  catch { state.proxyManifest = null; }
   // The take carries its own edit (`edit.mcl`), which is also what mc-render
   // reads; meta.json is the fallback for a clip that was never edited.
   state.trims = [];
@@ -1178,10 +1383,7 @@ async function selectClip(dir) {
   state.speedEdit = -1;
   syncSpeedControls();
   state.kfs = [];
-  try {
-    const st = await invoke('load_edit', { dir: c.dir });
-    if (st) applyLoadedEdit(st);
-  } catch {}
+  applyLoadedEdit(st);
   state.undoStack.length = 0;
   state.redoStack.length = 0;
   $('cropVideo').classList.remove('is-on');
@@ -1192,6 +1394,7 @@ async function selectClip(dir) {
   drawLeft();
   drawRight();
   scheduleStill();
+  return true;
 }
 
 async function loadClips() {
@@ -1206,22 +1409,23 @@ async function loadClips() {
   const empty = $('editEmpty');
   if (empty) empty.classList.add('is-hidden');
   fillClipSelect();
-  state.clip = state.clips[0];
-  $('monInfo').textContent = `${state.clip.mon_w}×${state.clip.mon_h} · ${state.clip.fps}fps`;
-  $('tcTotal').textContent = tc(state.clip.duration);
+  $('clipSel').style.display = '';
   $('viewEmpty').style.display = 'none';
   $('cropEmpty').style.display = 'none';
-  state.track = await invoke('track_points', { dir: state.clip.dir });
-  await rebake();
-  return true;
+  return selectClip(state.clips[0].dir);
 }
 
 async function rebake() {
-  if (!state.clip) return;
+  if (!state.clip) return false;
+  const dir = state.clip.dir, edit = editText();
   try {
-    state.bake = await invoke('api_bake', { dir: state.clip.dir, edit: editText() });
+    const bake = await invoke('api_bake', { dir, edit });
+    if (state.clip?.dir !== dir || editText() !== edit) return false;
+    state.bake = bake;
+    return true;
   } catch (e) {
-    toast('参数烘焙失败: ' + e);
+    if (state.clip?.dir === dir && editText() === edit) toast('参数烘焙失败: ' + e);
+    return false;
   }
 }
 
@@ -1800,13 +2004,18 @@ function outputFps() {
 // come back from the backend in one call.
 async function refreshProxySegments() {
   if (!state.clip) return;
+  const dir = state.clip.dir, edit = editText(), fps = outputFps();
   try {
     const segs = await invoke('proxy_segment_list', {
-      dir: state.clip.dir,
-      fps: outputFps(),
+      dir,
+      fps,
     });
-    state.proxySegs = Array.isArray(segs) ? segs : [];
+    if (state.clip?.dir !== dir || editText() !== edit) return;
+    const m = state.proxyManifest;
+    state.proxySegs = m?.edit === edit && m.fps === fps && Array.isArray(m.paths) && Array.isArray(segs)
+      ? segs.filter((s) => m.paths.includes(s.path)) : [];
   } catch {
+    if (state.clip?.dir !== dir || editText() !== edit) return;
     state.proxySegs = [];
   }
   state.proxyReady = state.proxySegs.length > 0;
@@ -1821,6 +2030,10 @@ async function refreshProxySegments() {
 // they must stop being played and must not be counted as covering anything.
 function invalidateProxy() {
   state.proxyStale = true;
+  state.proxyManifest = null;
+  if (state.clip) {
+    try { localStorage.removeItem('mc.proxy.v2.' + state.clip.dir); } catch {}
+  }
   state.proxySegs = [];
   state.proxySeg = null;
   state.proxyReady = false;
@@ -1884,6 +2097,7 @@ async function syncProxyTo(outSec) {
     return true;
   }
   // Different segment: load it into the idle element, then flip.
+  const dir = state.clip?.dir, edit = editText();
   const target = state.proxyActive === 'a' ? 'b' : 'a';
   const el = loadSegmentInto(target, seg, outSec);
   await new Promise((res) => {
@@ -1893,6 +2107,7 @@ async function syncProxyTo(outSec) {
     el.addEventListener('error', done, { once: true });
     setTimeout(done, 1500);
   });
+  if (state.clip?.dir !== dir || editText() !== edit || !state.proxySegs.includes(seg)) return false;
   showProxyElement(target, true);
   showProxyElement(state.proxyActive, false);
   state.proxyActive = target;
@@ -1943,6 +2158,8 @@ async function bakeSegment(fromSec, toSec) {
     return;
   }
   if (toSec - fromSec < 0.5) return;
+  const dir = state.clip.dir, edit = editText(), fps = outputFps();
+  const manifest = state.proxyManifest;
   state.proxyBusy = true;
   state.proxyBaking = { from: fromSec, to: toSec };
   const btn = $('btnProxy');
@@ -1967,13 +2184,21 @@ async function bakeSegment(fromSec, toSec) {
   }, 250);
 
   try {
-    await invoke('render_proxy_segment', {
-      dir: state.clip.dir,
-      edit: editText(),
+    const result = await invoke('render_proxy_segment', {
+      dir,
+      edit,
       height: 480,
       fromSec,
       toSec,
     });
+    // Persist which files belong to this edit; old segments can still exist
+    // on disk after a parameter change or a restart.
+    const paths = manifest?.edit === edit && manifest.fps === fps && Array.isArray(manifest.paths)
+      ? manifest.paths : [];
+    const next = { edit, fps, paths: [...new Set([...paths, String(result).split('|')[0]])] };
+    try { localStorage.setItem('mc.proxy.v2.' + dir, JSON.stringify(next)); } catch {}
+    if (state.clip?.dir !== dir || editText() !== edit) return;
+    state.proxyManifest = next;
     // The segments just written match the edit as it stands, so the stale flag
     // from an earlier parameter change no longer applies to them.
     state.proxyStale = false;
@@ -3738,14 +3963,11 @@ function leaveRecordTab() {
   const active = document.querySelector('.tab.is-active');
   requestAnimationFrame(() => moveGlider(active));
 
+  await invoke('preview_set_params', { edit: editText() })
+    .catch((e) => toast('参数同步失败：' + e, 4000));
+
   const ok = await loadClips();
   if (!ok) return;
-
-  state.frame = 0;
-  await setupMedia();
-  drawTimeline();
-  drawLeft();
-  scheduleStill();
 
   // preload neighbours so scrubbing feels instant
   setTimeout(() => scheduleStill(), 250);

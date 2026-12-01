@@ -1981,7 +1981,7 @@ qualitySelect.value = String(state.previewHeight);
 qualitySelect.onchange = () => {
   state.previewHeight = Number(qualitySelect.value);
   try { localStorage.setItem('mc.previewHeight', qualitySelect.value); } catch {}
-  setupMedia();
+  return setupMedia();
 };
 
 async function setupMedia() {

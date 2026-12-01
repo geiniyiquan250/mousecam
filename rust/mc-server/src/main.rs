@@ -104,6 +104,14 @@ fn dispatch(name: &str, args: &serde_json::Value) -> Result<serde_json::Value, S
         )?)),
         "record_stop" => Ok(s!(mc_api::record_stop()?)),
         "record_status" => Ok(s!(mc_api::record_status())),
+        "proxy_segment_list" => Ok(s!(mc_api::proxy_segment_list(
+            get_str(args, "dir"), get_i32(args, "fps", 30)))),
+        "render_proxy_segment" => Ok(s!(mc_api::render_proxy_segment(
+            get_str(args, "dir"), get_str(args, "edit"), get_u32(args, "height", 480),
+            args.get("fromSec").and_then(|v| v.as_f64()).ok_or("missing fromSec")?,
+            args.get("toSec").and_then(|v| v.as_f64()).ok_or("missing toSec")?,
+        )?)),
+        "export_progress" => Ok(s!(mc_api::export_progress())),
         "render_proxy" => Ok(s!(mc_api::render_proxy(
             get_str(args, "dir"),
             get_str(args, "edit"),

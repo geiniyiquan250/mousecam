@@ -82,11 +82,19 @@
           <span class="vp-title">跟拍视口</span>
           <span class="chip" id="cropInfo">—</span>
           <span class="spacer"></span>
+          <span class="proxy-progress is-hidden" id="proxyProgress" title="生成预览的进度">
+            <i id="proxyBar"></i>
+          </span>
+          <span class="chip chip-quiet is-hidden" id="proxyPercent">0%</span>
           <button class="head-btn" id="btnProxy" title="按当前参数生成低清代理，用于顺滑播放">生成预览</button>
           <span class="chip chip-quiet" id="expandInfo">—</span>
         </div>
         <div class="vp-body" id="cropWrap">
           <video id="cropVideo" class="vp-media" muted playsinline></video>
+          <!-- The second element holds the next baked segment, preloaded and
+               already seeked, so crossing a boundary swaps visibility instead
+               of loading a file in front of the user. -->
+          <video id="cropVideoB" class="vp-media" muted playsinline></video>
           <canvas id="cropCanvas"></canvas>
           <div class="vp-empty" id="cropEmpty">—</div>
         </div>

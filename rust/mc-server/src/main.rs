@@ -140,10 +140,12 @@ fn dispatch(name: &str, args: &serde_json::Value) -> Result<serde_json::Value, S
                 None | Some(serde_json::Value::Null) => None,
                 Some(v) => Some(v.as_u64().ok_or("体积上限必须是正整数字节数")?),
             };
+            let priority = serde_json::from_value(args["webpPriority"].clone())
+                .map_err(|_| "未知的 WebP 导出取舍")?;
             Ok(s!(mc_api::export(get_str(args, "dir"), get_str(args, "edit"), get_str(args, "out"),
                 args.get("format").and_then(|v| v.as_str()).map(str::to_string),
                 get_opt_i32(args, "quality"), get_opt_i32(args, "width"), get_opt_i32(args, "fps"),
-                limit, args.get("jobId").and_then(|v| v.as_str()).map(str::to_string),
+                limit, priority, args.get("jobId").and_then(|v| v.as_str()).map(str::to_string),
             )?))
         }
         other => Err(format!("unknown command: {other}")),

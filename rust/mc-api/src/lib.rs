@@ -10,7 +10,7 @@ use mc_engine::ffmpeg::FrameReader;
 use mc_engine::render::{bake_path, frame_src_rect};
 use mc_engine::resample::Resampler;
 use mc_engine::Settings;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -668,6 +668,14 @@ const WEBP_MAX_ATTEMPTS: i32 = 7;
 const WEBP_HIGHEST_QUALITY: i32 = 10;
 const WEBP_LOWEST_QUALITY: i32 = 54;
 
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum WebpPriority {
+    Quality,
+    FrameRate,
+    Balanced,
+}
+
 fn next_webp_crf(
     max_bytes: u64, oversized: (i32, u64), fitting: (i32, u64),
 ) -> i32 {
@@ -727,13 +735,21 @@ fn webp_under_limit(
     job: &ExportJob,
     preferred: WebpGeometry,
     min_width: i32,
+    priority: WebpPriority,
     mut render: impl FnMut(&std::path::Path, i32, i32, WebpGeometry) -> Result<mc_engine::render::RenderSummary, String>,
 ) -> Result<(mc_engine::render::RenderSummary, u64, WebpGeometry), String> {
     let files = WebpTrials::new(out)?;
     let mut best = None;
     let mut smallest = u64::MAX;
     let mut slot = 0;
-    let (mut lo, mut hi) = (WEBP_HIGHEST_QUALITY, WEBP_LOWEST_QUALITY);
+    // ponytail: fixed quality thresholds steer the geometry search. A
+    // content-specific threshold would need more trial encodes.
+    let quality_threshold = match priority {
+        WebpPriority::Quality => 30,
+        WebpPriority::Balanced => 42,
+        WebpPriority::FrameRate => WEBP_LOWEST_QUALITY,
+    };
+    let (mut lo, mut hi) = (WEBP_HIGHEST_QUALITY, quality_threshold);
     let (mut oversized, mut fitting) = (None, None);
     let mut crf = lo;
     let mut geometry = preferred;
@@ -751,23 +767,46 @@ fn webp_under_limit(
             fitting = Some((crf, bytes));
             slot ^= 1;
             hi = crf - 1;
-        } else if crf == WEBP_LOWEST_QUALITY {
-            if geometry == minimum {
+        } else if crf == hi && best.is_none() {
+            if attempt == WEBP_MAX_ATTEMPTS {
                 break;
             }
-            let ratio = max_bytes as f64 / bytes as f64;
-            if attempt >= WEBP_MAX_ATTEMPTS - 1 {
-                geometry = minimum;
-            } else if geometry.width > min_width {
-                // With the same aspect ratio, pixel count scales with width squared.
-                let scale = (ratio.sqrt() * 0.94).clamp(0.25, 0.90);
-                geometry.width = ((geometry.width as f64 * scale) as i32).max(min_width);
+            // Reserve a lower-quality trial at the current size before
+            // spending the last attempts on further geometry reductions.
+            if geometry == minimum
+                || (crf < WEBP_LOWEST_QUALITY && attempt >= WEBP_MAX_ATTEMPTS - 3)
+            {
+                if crf == WEBP_LOWEST_QUALITY {
+                    break;
+                }
+                lo = crf + 1;
+                oversized = Some((crf, bytes));
+                hi = WEBP_LOWEST_QUALITY;
             } else {
-                let scale = (ratio * 0.94).clamp(0.25, 0.90);
-                geometry.fps = ((geometry.fps as f64 * scale) as i32).max(minimum.fps);
+                let ratio = max_bytes as f64 / bytes as f64;
+                let scale = |value: i32, floor, factor: f64| {
+                    ((value as f64 * (factor * 0.94).clamp(0.25, 0.90)) as i32).max(floor)
+                };
+                if attempt == WEBP_MAX_ATTEMPTS - 1 {
+                    geometry = minimum;
+                    hi = WEBP_LOWEST_QUALITY;
+                } else if geometry.width == min_width
+                    || (priority == WebpPriority::Quality && geometry.fps > minimum.fps)
+                {
+                    geometry.fps = scale(geometry.fps, minimum.fps, ratio);
+                } else if geometry.fps == minimum.fps || priority == WebpPriority::FrameRate {
+                    geometry.width = scale(geometry.width, min_width, ratio.sqrt());
+                } else {
+                    // Pixel count scales with width squared, so applying the
+                    // same factor to width and fps scales work by its cube.
+                    let factor = ratio.cbrt();
+                    geometry.width = scale(geometry.width, min_width, factor);
+                    geometry.fps = scale(geometry.fps, minimum.fps, factor);
+                }
+                lo = WEBP_HIGHEST_QUALITY;
+                oversized = None;
             }
-            lo = WEBP_HIGHEST_QUALITY;
-            oversized = None;
+            crf = hi;
             continue;
         } else {
             oversized = Some((crf, bytes));
@@ -817,10 +856,11 @@ mod webp_limit_tests {
             std::fs::write(path, vec![q as u8; (70 - q) as usize]).unwrap();
             Ok(RenderSummary { frames: 3, duration: 0.3, elapsed: 0.0, out_path: path.into() })
         };
-        assert!(webp_under_limit(&out, 9, &job, geometry, 64, fake).is_err());
+        let priority = WebpPriority::FrameRate;
+        assert!(webp_under_limit(&out, 9, &job, geometry, 64, priority, fake).is_err());
         assert_eq!(std::fs::read(&out).unwrap(), b"existing");
         export_cancel(Some("older-job".into()));
-        let (_, size, saved_geometry) = webp_under_limit(&out, 44, &job, geometry, 64, fake).unwrap();
+        let (_, size, saved_geometry) = webp_under_limit(&out, 44, &job, geometry, 64, priority, fake).unwrap();
         assert_eq!(size, 44);
         assert_eq!(saved_geometry, geometry);
         assert_eq!(std::fs::read(&out).unwrap(), vec![26; 44]);
@@ -829,7 +869,7 @@ mod webp_limit_tests {
             export_cancel(Some("test".into()));
             result
         };
-        assert!(webp_under_limit(&out, 64, &job, geometry, 64, cancel_late).err().unwrap().contains("取消"));
+        assert!(webp_under_limit(&out, 64, &job, geometry, 64, priority, cancel_late).err().unwrap().contains("取消"));
         drop(job);
         let job = ExportJob::new("export", Some("test".into()), WEBP_MAX_ATTEMPTS);
         let cancel_on_last_attempt = |path: &std::path::Path, q, attempt, geometry| {
@@ -839,27 +879,42 @@ mod webp_limit_tests {
             }
             result
         };
-        assert!(webp_under_limit(&out, 9, &job, geometry, 64, cancel_on_last_attempt).err().unwrap().contains("取消"));
+        assert!(webp_under_limit(&out, 9, &job, geometry, 64, priority, cancel_on_last_attempt).err().unwrap().contains("取消"));
         assert_eq!(std::fs::read(&out).unwrap(), vec![26; 44]);
         assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
     }
 
     #[test]
-    fn capped_webp_reduces_width_and_fps_when_quality_alone_cannot_fit() {
+    fn capped_webp_adjusts_width_fps_and_quality_by_priority() {
         let _lock = RENDER_LOCK.lock().unwrap();
         let dir = WebpTrials::new(&std::env::temp_dir().join("export.webp")).unwrap();
         let out = dir.path(0);
         let job = ExportJob::new("export", None, WEBP_MAX_ATTEMPTS);
         let preferred = WebpGeometry { width: 1280, fps: 30 };
         let encode = |path: &std::path::Path, q, _, geometry: WebpGeometry| {
-            let bytes = geometry.width * geometry.fps * (70 - q) / 16;
-            std::fs::write(path, vec![0; bytes as usize]).unwrap();
+            let bytes = i64::from(geometry.width).pow(2) * i64::from(geometry.fps) * i64::from(70 - q) / 4096;
+            std::fs::write(path, vec![q as u8; bytes as usize]).unwrap();
             Ok(RenderSummary { frames: geometry.fps, duration: 1.0, elapsed: 0.0, out_path: path.into() })
         };
-        let (_, size, geometry) = webp_under_limit(&out, 500, &job, preferred, 64, encode).unwrap();
-        assert_eq!(geometry, WebpGeometry { width: 64, fps: 7 });
-        assert!(size <= 500);
-        assert_eq!(out.metadata().unwrap().len(), size);
+        let run = |limit, priority| {
+            let (_, size, geometry) = webp_under_limit(&out, limit, &job, preferred, 64, priority, encode).unwrap();
+            assert!(size <= limit);
+            let output = std::fs::read(&out).unwrap();
+            assert_eq!(output.len() as u64, size);
+            (geometry, output[0])
+        };
+        let (quality, quality_crf) = run(160_000, WebpPriority::Quality);
+        let (balanced, balanced_crf) = run(160_000, WebpPriority::Balanced);
+        let (frame_rate, frame_rate_crf) = run(160_000, WebpPriority::FrameRate);
+        assert_eq!(quality.width, preferred.width);
+        assert!(balanced.width < preferred.width);
+        assert_eq!(frame_rate.fps, preferred.fps);
+        assert!(quality.fps < balanced.fps && balanced.fps < frame_rate.fps);
+        assert!(quality_crf < balanced_crf && balanced_crf < frame_rate_crf);
+        for priority in [WebpPriority::Quality, WebpPriority::FrameRate, WebpPriority::Balanced] {
+            let (small, _) = run(85, priority);
+            assert_eq!(small, WebpGeometry { width: 64, fps: 5 });
+        }
     }
 
     #[test]
@@ -896,10 +951,11 @@ mod webp_limit_tests {
             assert_eq!(actual, geometry);
             render(path, q, &mut |_, _| true)
         };
-        let (saved, bytes, _) = webp_under_limit(&out, upper, &job, geometry, 64, &mut complete).unwrap();
+        let priority = WebpPriority::FrameRate;
+        let (saved, bytes, _) = webp_under_limit(&out, upper, &job, geometry, 64, priority, &mut complete).unwrap();
         assert_eq!((saved.frames, bytes), (high.frames, upper));
         assert_eq!(std::fs::read(&out).unwrap(), std::fs::read(&reference).unwrap());
-        let (_, reduced, _) = webp_under_limit(&out, upper - 1, &job, geometry, 64, &mut complete).unwrap();
+        let (_, reduced, _) = webp_under_limit(&out, upper - 1, &job, geometry, 64, priority, &mut complete).unwrap();
         assert!(reduced < upper);
         let mut end_checks = 0;
         let stopped = render(&reference, 10, &mut |done, total| {
@@ -1007,6 +1063,7 @@ pub fn export(
     width: Option<i32>,
     fps: Option<i32>,
     max_bytes: Option<u64>,
+    webp_priority: Option<WebpPriority>,
     job_id: Option<String>,
 ) -> Result<String, String> {
     let fmt = mc_engine::ffmpeg::VideoFormat::parse(format.as_deref().unwrap_or_default());
@@ -1056,7 +1113,9 @@ pub fn export(
             .find(|&width| s.output_size_for_width(width).is_ok())
             .unwrap_or(preferred.width);
         let mut settings = s.clone();
-        let (sum, bytes, geometry) = webp_under_limit(&out_path, limit, &job, preferred, min_width, |path, q, attempt, geometry| {
+        // Requests without a priority keep the original width-first search.
+        let priority = webp_priority.unwrap_or(WebpPriority::FrameRate);
+        let (sum, bytes, geometry) = webp_under_limit(&out_path, limit, &job, preferred, min_width, priority, |path, q, attempt, geometry| {
             if identify()? != source { return Err("原片已变化，请重新导出".into()); }
             settings.fps = geometry.fps;
             let sum = render(path, q, attempt, &settings, Some(geometry.width))?;
@@ -1117,14 +1176,6 @@ pub fn export(
         } else {
             mc_engine::mc_info!("export", "已加入 {} 条音轨，起点 {at:.3}s", audio.len());
         }
-    }
-    // Show the result where it landed: exporting is the end of a long session
-    // and hunting for the file in a captures folder is pure friction.
-    #[cfg(windows)]
-    {
-        let _ = std::process::Command::new("explorer")
-            .arg(format!("/select,{}", sum.out_path.display()))
-            .spawn();
     }
     // The size is read off the finished file, so it includes the audio muxed
     // after rendering and is the number the user sees in Explorer.

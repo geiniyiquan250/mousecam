@@ -1237,13 +1237,15 @@ $('btnExport').onclick = () => {
 };
 
 let exportJobId = null;
-const exportFields = ['exFormat', 'exWebpMode', 'exSizeLimit', 'exQuality', 'exWidth', 'exFps'];
+const exportFields = ['exFormat', 'exWebpMode', 'exSizeLimit', 'exPriority', 'exQuality', 'exWidth', 'exFps'];
 
 function syncExportOptions() {
   const webp = $('exFormat').value === 'webp';
   const limited = webp && $('exWebpMode').value === 'limit';
   $('exWebpModeRow').hidden = !webp;
   $('exSizeRow').hidden = $('exSizeHint').hidden = !limited;
+  $('exPriorityRow').hidden = $('exPriorityHint').hidden = !limited;
+  $('exPriorityHint').textContent = $('exPriority').querySelector(':checked').dataset.hint;
   $('exQualityRow').hidden = limited;
   $('exError').hidden = true;
   $('exSizeLimit').removeAttribute('aria-invalid');
@@ -1257,7 +1259,7 @@ function webpLimitBytes(text) {
   return Number.isSafeInteger(bytes) && bytes > 0 ? bytes : null;
 }
 
-$('exFormat').onchange = $('exWebpMode').onchange = syncExportOptions;
+$('exFormat').onchange = $('exWebpMode').onchange = $('exPriority').onchange = syncExportOptions;
 $('exSizeLimit').oninput = syncExportOptions;
 
 $('exQuality').oninput = () => {
@@ -1338,6 +1340,7 @@ $('exGo').onclick = async () => {
       width: Number($('exWidth').value),
       fps: Number($('exFps').value),
       maxBytes: limit,
+      webpPriority: limited ? $('exPriority').querySelector(':checked').value : null,
       jobId,
     });
     $('exportModal').classList.add('is-hidden');

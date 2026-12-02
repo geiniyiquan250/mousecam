@@ -746,6 +746,21 @@ select {
 .frow > select, .frow > input[type=range] { width: 100%; }
 #exportModal [hidden], #exProgress.is-hidden, #exStop.is-hidden { display: none; }
 #exSizeLimit { min-width: 0; cursor: text; }
+#exPriority {
+  grid-column: span 2;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  border: 0;
+}
+#exPriority label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+}
+#exPriority input { accent-color: var(--accent); }
 .frow > em {
   font-style: normal;
   text-align: right;

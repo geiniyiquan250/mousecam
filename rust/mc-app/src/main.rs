@@ -298,10 +298,11 @@ async fn export(
     width: Option<i32>,
     fps: Option<i32>,
     max_bytes: Option<u64>,
+    webp_priority: Option<mc_api::WebpPriority>,
     job_id: Option<String>,
 ) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        mc_api::export(dir, edit, out, format, quality, width, fps, max_bytes, job_id)
+        mc_api::export(dir, edit, out, format, quality, width, fps, max_bytes, webp_priority, job_id)
     })
     .await
     .map_err(|e| format!("export thread: {e}"))?

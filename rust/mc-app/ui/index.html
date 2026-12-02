@@ -262,7 +262,16 @@
           <input class="sel-mini" type="text" inputmode="decimal" id="exSizeLimit" value="5" aria-describedby="exSizeHint" />
           <em>MB</em>
         </label>
-        <div class="fhint" id="exSizeHint" hidden>超限时自动调整质量、宽度或帧率。1 MB = 1,000,000 字节。</div>
+        <div class="fhint" id="exSizeHint" hidden>1 MB = 1,000,000 字节。</div>
+        <div class="frow" id="exPriorityRow" hidden>
+          <span id="exPriorityLabel">取舍</span>
+          <fieldset id="exPriority" aria-labelledby="exPriorityLabel" aria-describedby="exPriorityHint">
+            <label><input type="radio" name="webpPriority" value="quality" data-hint="优先保留清晰度，超限时先降帧率。" />优先画质</label>
+            <label><input type="radio" name="webpPriority" value="frameRate" data-hint="优先保留流畅度，超限时先降画质或宽度。" />优先帧率</label>
+            <label><input type="radio" name="webpPriority" value="balanced" data-hint="适度降低画质，必要时一起调整宽度和帧率。" checked />均衡</label>
+          </fieldset>
+        </div>
+        <div class="fhint" id="exPriorityHint" hidden></div>
         <label class="frow" id="exQualityRow"><span>质量</span>
           <input type="range" id="exQuality" min="10" max="32" step="1" value="18" />
           <em id="exQualityVal">18</em>

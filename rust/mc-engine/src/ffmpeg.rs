@@ -345,6 +345,20 @@ impl FrameReader {
         h: i32,
         scale: Option<(i32, i32)>,
     ) -> Result<Self, String> {
+        let filter = scale.map(|(sw, sh)| format!("scale={sw}:{sh}"));
+        Self::open_filtered(ffmpeg, input, seek, w, h, filter.as_deref(), false)
+    }
+
+    pub(crate) fn open_selected(
+        ffmpeg: &Path, input: &Path, w: i32, h: i32, filter: &str,
+    ) -> Result<Self, String> {
+        Self::open_filtered(ffmpeg, input, None, w, h, Some(filter), true)
+    }
+
+    fn open_filtered(
+        ffmpeg: &Path, input: &Path, seek: Option<f64>, w: i32, h: i32,
+        filter: Option<&str>, passthrough: bool,
+    ) -> Result<Self, String> {
         let mut cmd = Command::new(ffmpeg);
         cmd.args(["-hide_banner", "-loglevel", "error"]);
         if let Some(t) = seek {
@@ -353,8 +367,12 @@ impl FrameReader {
             cmd.args(["-ss", &format!("{:.6}", (t - 0.001).max(0.0))]);
         }
         cmd.args(["-i"]).arg(input);
-        if let Some((sw, sh)) = scale {
-            cmd.args(["-vf", &format!("scale={}:{}", sw, sh)]);
+        if let Some(filter) = filter {
+            cmd.args(["-vf", filter]);
+        }
+        if passthrough {
+            // Keep gaps in timestamps from turning into duplicated raw frames.
+            cmd.args(["-fps_mode", "passthrough"]);
         }
         cmd.args(["-f", "rawvideo", "-pix_fmt", "bgra"]).arg("-");
 

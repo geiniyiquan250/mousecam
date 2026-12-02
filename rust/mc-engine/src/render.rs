@@ -186,6 +186,53 @@ pub fn render_clip(
     render_clip_range(clip, ffmpeg, out, s, edit, fmt, crf, FrameRange::ALL, None, progress)
 }
 
+fn sparse_frame_filter(frames: &[i32]) -> Option<String> {
+    let mut ranges: Vec<(i32, i32)> = Vec::new();
+    let mut unique = 0;
+    for &frame in frames {
+        if let Some((_, end)) = ranges.last_mut() {
+            if frame == *end {
+                continue;
+            }
+            if frame == *end + 1 {
+                *end = frame;
+                unique += 1;
+                continue;
+            }
+        }
+        ranges.push((frame, frame));
+        // ponytail: keep the expression within the Windows command line limit.
+        // Longer sparse timelines use sequential reads until a filter file is needed.
+        if ranges.len() > 650 {
+            return None;
+        }
+        unique += 1;
+    }
+    if unique * 2 > i64::from(frames.last().copied()?) + 1 {
+        return None;
+    }
+
+    fn append(expr: &mut String, ranges: &[(i32, i32)]) {
+        use std::fmt::Write as _;
+        match ranges {
+            [(start, end)] if start == end => write!(expr, r"eq(n\,{start})").unwrap(),
+            [(start, end)] => write!(expr, r"between(n\,{start}\,{end})").unwrap(),
+            _ => {
+                let (left, right) = ranges.split_at(ranges.len() / 2);
+                write!(expr, r"if(lt(n\,{})\,", right[0].0).unwrap();
+                append(expr, left);
+                expr.push_str(r"\,");
+                append(expr, right);
+                expr.push(')');
+            }
+        }
+    }
+
+    let mut filter = String::from("select=");
+    append(&mut filter, &ranges);
+    (filter.len() <= 24_000).then_some(filter)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_clip_range(
     clip: &ClipInfo,
@@ -290,8 +337,16 @@ pub fn render_clip_range(
     } else {
         None
     };
-    let mut reader = FrameReader::open(ffmpeg, &clip.master, seek_from, clip.mon.w, clip.mon.h)
-        .map_err(|e| format!("打开母片失败: {e}"))?;
+    let selected = if fmt == VideoFormat::WebPAnim && seek_from.is_none() {
+        sparse_frame_filter(&src_of_out)
+    } else {
+        None
+    };
+    let mut reader = if let Some(filter) = &selected {
+        FrameReader::open_selected(ffmpeg, &clip.master, clip.mon.w, clip.mon.h, filter)
+    } else {
+        FrameReader::open(ffmpeg, &clip.master, seek_from, clip.mon.w, clip.mon.h)
+    }.map_err(|e| format!("打开母片失败: {e}"))?;
     let mut writer = FrameWriter::open(ffmpeg, out, out_w, out_h, s.fps, fmt, crf)?;
     // The reader now starts at `first_src`, so target indices are relative to it.
     let src_base = if seek_from.is_some() { first_src } else { 0 };
@@ -315,23 +370,19 @@ pub fn render_clip_range(
 
     let t0 = Instant::now();
     let mut written = 0i32;
-    let mut src_cur = 0i32;
+    let mut previous_src = src_base - 1;
 
-    for k in 0..total {
-        let target = src_of_out[k as usize];
-        // `src_cur` counts frames delivered since the reader opened; `target`
-        // is absolute, so compare against the base the reader started at.
-        while src_cur + src_base <= target {
-            if !reader.read_frame(&mut frame_buf) {
-                src_cur = -1;
-                break;
-            }
-            src_cur += 1;
-        }
-        if src_cur < 0 {
+    for (k, &target) in src_of_out.iter().enumerate() {
+        let frames_to_read = if selected.is_some() {
+            i32::from(target != previous_src)
+        } else {
+            target - previous_src
+        };
+        if !(0..frames_to_read).all(|_| reader.read_frame(&mut frame_buf)) {
             log_line(&format!("decode ended at out frame {k}"));
             break;
         }
+        previous_src = target;
 
         let (mut lx, mut ly, mut rw, mut rh) = if subpixel() {
             let (fx, fy, fw, fh) = frame_src_rectf(&path[target as usize], clip.mon);
@@ -511,7 +562,7 @@ mod pointer_tests {
 
 #[cfg(test)]
 mod range_tests {
-    use super::FrameRange;
+    use super::{sparse_frame_filter, FrameRange, FrameReader};
 
     /// The whole-timeline form must not clip anything.
     #[test]
@@ -519,5 +570,33 @@ mod range_tests {
         let r = FrameRange::ALL;
         assert_eq!(r.start, 0);
         assert!(r.count < 0, "a negative count means 'to the end'");
+    }
+
+    #[test]
+    fn sparse_reads_return_the_same_source_frames_as_sequential_reads() {
+        use std::os::windows::process::CommandExt;
+        let Some(ffmpeg) = crate::clip::find_ffmpeg() else { return };
+        let source = std::env::temp_dir().join(format!("mc-sparse-{}.mp4", std::process::id()));
+        let generated = std::process::Command::new(&ffmpeg).creation_flags(0x0800_0000)
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=128x72:rate=10:duration=2",
+                "-c:v", "libx264", "-threads", "1", "-pix_fmt", "yuv420p"])
+            .arg(&source).output().unwrap();
+        assert!(generated.status.success(), "{}", String::from_utf8_lossy(&generated.stderr));
+        let indices = [1, 1, 7, 8, 16, 19];
+        let filter = sparse_frame_filter(&indices).unwrap();
+        let mut sequential = FrameReader::open(&ffmpeg, &source, None, 128, 72).unwrap();
+        let mut sparse = FrameReader::open_selected(&ffmpeg, &source, 128, 72, &filter).unwrap();
+        let mut expected = vec![0; 128 * 72];
+        let mut actual = expected.clone();
+        for index in 0..20 {
+            assert!(sequential.read_frame(&mut expected));
+            if indices.contains(&index) {
+                assert!(sparse.read_frame(&mut actual));
+                assert!(actual == expected, "source frame {index} differs");
+            }
+        }
+        assert!(!sparse.read_frame(&mut actual));
+        drop((sequential, sparse));
+        std::fs::remove_file(source).unwrap();
     }
 }

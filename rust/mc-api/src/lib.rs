@@ -668,6 +668,20 @@ const WEBP_MAX_ATTEMPTS: i32 = 7;
 const WEBP_HIGHEST_QUALITY: i32 = 10;
 const WEBP_LOWEST_QUALITY: i32 = 54;
 
+fn next_webp_crf(
+    max_bytes: u64, oversized: (i32, u64), fitting: (i32, u64),
+) -> i32 {
+    let quality = |crf: i32| f64::from(WEBP_LOWEST_QUALITY - crf).ln_1p();
+    let (larger_crf, larger_bytes) = oversized;
+    let (smaller_crf, smaller_bytes) = fitting;
+    let fraction = (max_bytes as f64 / larger_bytes as f64).ln()
+        / (smaller_bytes as f64 / larger_bytes as f64).ln();
+    let high = quality(larger_crf);
+    let low = quality(smaller_crf);
+    let estimate = f64::from(WEBP_LOWEST_QUALITY) - (high + (low - high) * fraction).exp_m1();
+    estimate.round() as i32
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct WebpGeometry {
     width: i32,
@@ -719,9 +733,8 @@ fn webp_under_limit(
     let mut best = None;
     let mut smallest = u64::MAX;
     let mut slot = 0;
-    // ponytail: search the quality boundary heuristically; exhaustive search
-    // is needed to guarantee the best result when file sizes are nonmonotone.
     let (mut lo, mut hi) = (WEBP_HIGHEST_QUALITY, WEBP_LOWEST_QUALITY);
+    let (mut oversized, mut fitting) = (None, None);
     let mut crf = lo;
     let mut geometry = preferred;
     let minimum = WebpGeometry { width: min_width, fps: preferred.fps.min(5) };
@@ -735,6 +748,7 @@ fn webp_under_limit(
         smallest = smallest.min(bytes);
         if bytes <= max_bytes {
             best = Some((slot, summary, geometry));
+            fitting = Some((crf, bytes));
             slot ^= 1;
             hi = crf - 1;
         } else if crf == WEBP_LOWEST_QUALITY {
@@ -753,14 +767,22 @@ fn webp_under_limit(
                 geometry.fps = ((geometry.fps as f64 * scale) as i32).max(minimum.fps);
             }
             lo = WEBP_HIGHEST_QUALITY;
+            oversized = None;
             continue;
         } else {
+            oversized = Some((crf, bytes));
             lo = crf + 1;
         }
         if lo > hi {
             break;
         }
-        crf = if attempt == 1 { hi } else { (lo + hi) / 2 };
+        crf = match (oversized, fitting) {
+            // ponytail: estimate the next trial from measured sizes. Searching
+            // every quality would cover nonmonotone sizes but take longer.
+            (Some(larger), Some(smaller)) => next_webp_crf(max_bytes, larger, smaller).clamp(lo, hi),
+            (None, Some(_)) => (lo + hi) / 2,
+            _ => hi,
+        };
     }
     if job.cancelled() {
         return Err("导出已取消".into());

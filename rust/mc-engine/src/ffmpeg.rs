@@ -116,11 +116,11 @@ impl VideoFormat {
                 .map(|s| s.to_string()),
             ),
             VideoFormat::WebPAnim => {
-                // `crf` counts up as quality drops (8 best .. 40 worst), WebP's
+                // `crf` counts up as quality drops, WebP's
                 // `-quality` counts the other way, so map one onto the other.
                 // `preset text` keeps small glyphs crisp, which is what a
                 // screen recording is mostly made of.
-                let q = (100.0 - (crf as f32 - 8.0) * 2.2).clamp(30.0, 95.0);
+                let q = (100.0 - (crf as f32 - 8.0) * 2.2).clamp(0.0, 95.0);
                 a.extend(
                     [
                         "-c:v", "libwebp_anim", "-preset", "text",
@@ -616,6 +616,7 @@ mod webp_tests {
         assert!(best > mid && mid > worst, "{best} {mid} {worst}");
         assert!((30.0..=95.0).contains(&worst), "clamped into libwebp's range");
         assert!((30.0..=95.0).contains(&best));
+        assert_eq!(q(54), 0.0);
     }
 
     /// A screen recording is mostly glyphs, so the encoder must be told so.

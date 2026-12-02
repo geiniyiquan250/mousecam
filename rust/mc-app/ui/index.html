@@ -258,11 +258,11 @@
             <option value="limit">限制体积</option>
           </select>
         </label>
-        <label class="frow" id="exSizeRow" hidden><span>最大体积</span>
+        <label class="frow" id="exSizeRow" hidden><span>上限</span>
           <input class="sel-mini" type="text" inputmode="decimal" id="exSizeLimit" value="5" aria-describedby="exSizeHint" />
           <em>MB</em>
         </label>
-        <div class="fhint" id="exSizeHint" hidden>1 MB = 1,000,000 字节。可能需要多次试编码。</div>
+        <div class="fhint" id="exSizeHint" hidden>超限时自动调整质量、宽度或帧率。1 MB = 1,000,000 字节。</div>
         <label class="frow" id="exQualityRow"><span>质量</span>
           <input type="range" id="exQuality" min="10" max="32" step="1" value="18" />
           <em id="exQualityVal">18</em>

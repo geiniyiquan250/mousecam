@@ -1233,33 +1233,79 @@ $('btnExport').onclick = () => {
   if (!state.clip || !commitAspectDrafts()) return;
   $('exportModal').classList.remove('is-hidden');
   $('exHint').textContent = `输出到 ${state.clip.dir}\\export.*`;
+  syncExportOptions();
 };
+
+let exportJobId = null;
+const exportFields = ['exFormat', 'exWebpMode', 'exSizeLimit', 'exQuality', 'exWidth', 'exFps'];
+
+function syncExportOptions() {
+  const webp = $('exFormat').value === 'webp';
+  const limited = webp && $('exWebpMode').value === 'limit';
+  $('exWebpModeRow').hidden = !webp;
+  $('exSizeRow').hidden = $('exSizeHint').hidden = !limited;
+  $('exQualityRow').hidden = limited;
+  $('exError').hidden = true;
+  $('exSizeLimit').removeAttribute('aria-invalid');
+  return limited;
+}
+
+function webpLimitBytes(text) {
+  const parts = /^(\d*)(?:\.(\d{1,6}))?$/.exec(text.trim());
+  if (!parts) return null;
+  const bytes = Number(parts[1] + (parts[2] || '').padEnd(6, '0'));
+  return Number.isSafeInteger(bytes) && bytes > 0 ? bytes : null;
+}
+
+$('exFormat').onchange = $('exWebpMode').onchange = syncExportOptions;
+$('exSizeLimit').oninput = syncExportOptions;
 
 $('exQuality').oninput = () => {
   $('exQualityVal').textContent = $('exQuality').value;
 };
 
-$('exCancel').onclick = () => $('exportModal').classList.add('is-hidden');
+$('exCancel').onclick = () => {
+  if (!exportJobId) $('exportModal').classList.add('is-hidden');
+};
 
 $('exportModal').addEventListener('mousedown', (e) => {
-  if (e.target === $('exportModal')) $('exportModal').classList.add('is-hidden');
+  if (e.target === $('exportModal')) $('exCancel').onclick();
 });
 
 $('exStop').onclick = () => {
-  invoke('export_cancel').catch(() => {});
+  const jobId = exportJobId;
+  if (!jobId) return;
   $('exStop').disabled = true;
-  setTimeout(() => { $('exStop').disabled = false; }, 1200);
+  $('exStop').textContent = '正在取消…';
+  invoke('export_cancel', { jobId }).catch(() => {
+    if (jobId !== exportJobId) return;
+    $('exStop').textContent = '停止导出';
+    $('exStop').disabled = false;
+  });
 };
 
 $('exGo').onclick = async () => {
-  if (!state.clip) return;
+  if (!state.clip || exportJobId) return;
   try { outputSize(state.edit, Number($('exWidth').value) || state.edit.width); }
   catch (e) { toast(e.message, 4000); return; }
+  const limited = syncExportOptions();
+  const limit = limited ? webpLimitBytes($('exSizeLimit').value) : null;
+  if (limited && limit === null) {
+    $('exError').textContent = '请输入大于 0 的有效体积，最多 6 位小数。';
+    $('exError').hidden = false;
+    $('exSizeLimit').setAttribute('aria-invalid', 'true');
+    $('exSizeLimit').focus();
+    return;
+  }
+  const jobId = Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-');
+  exportJobId = jobId;
   const btn = $('exGo');
   const stopBtn = $('exStop');
   const openedAt = Date.now();
   btn.disabled = true;
   btn.textContent = '导出中…';
+  for (const id of [...exportFields, 'exCancel']) $(id).disabled = true;
+  stopBtn.disabled = true;
   stopBtn.classList.remove('is-hidden');
   $('exProgress').classList.remove('is-hidden');
   $('exBarFill').style.width = '0%';
@@ -1271,11 +1317,14 @@ $('exGo').onclick = async () => {
   const poll = setInterval(async () => {
     try {
       const p = await invoke('export_progress');
-      if (!p || !p.active) return;
+      if (!p?.active || p.job_id !== jobId || exportJobId !== jobId) return;
+      if (stopBtn.textContent === '停止导出') stopBtn.disabled = false;
       const pct = p.total > 0 ? Math.round((p.done / p.total) * 100) : 0;
       $('exBarFill').style.width = pct + '%';
-      $('exPercent').textContent = pct + '%';
-      $('exFrames').textContent = p.total ? `${p.done} / ${p.total} 帧` : '';
+      $('exPercent').textContent = p.total && p.done >= p.total ? '正在完成编码…' : pct + '%';
+      $('exFrames').textContent = limited && p.attempt
+        ? `第 ${p.attempt} 次试编（最多 ${p.max_attempts} 次）`
+        : p.total ? `${p.done} / ${p.total} 帧` : '';
     } catch {}
   }, 250);
 
@@ -1288,15 +1337,24 @@ $('exGo').onclick = async () => {
       quality: Number($('exQuality').value),
       width: Number($('exWidth').value),
       fps: Number($('exFps').value),
+      maxBytes: limit,
+      jobId,
     });
     $('exportModal').classList.add('is-hidden');
-    toast('已导出 ' + r, 4200);
+    toast('已导出 ' + r, limited ? 6500 : 4200);
     state.exportFormat = $('exFormat').value;
   } catch (e) {
     const msg = String(e);
-    toast(msg.includes('取消') ? '已取消导出' : '导出失败: ' + msg, 5000);
+    if (msg.includes('取消')) toast('已取消导出');
+    else {
+      $('exError').textContent = msg;
+      $('exError').hidden = false;
+    }
   } finally {
     clearInterval(poll);
+    exportJobId = null;
+    for (const id of [...exportFields, 'exCancel']) $(id).disabled = false;
+    stopBtn.textContent = '停止导出';
     stopBtn.classList.add('is-hidden');
     $('exProgress').classList.add('is-hidden');
     // keep the button readable for at least a moment on fast exports

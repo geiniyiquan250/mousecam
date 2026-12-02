@@ -103,8 +103,8 @@ async fn export_progress() -> mc_api::ProgressDto {
 }
 
 #[tauri::command]
-async fn export_cancel() {
-    mc_api::export_cancel();
+async fn export_cancel(job_id: Option<String>) {
+    mc_api::export_cancel(job_id);
 }
 
 #[tauri::command]
@@ -297,9 +297,11 @@ async fn export(
     quality: Option<i32>,
     width: Option<i32>,
     fps: Option<i32>,
+    max_bytes: Option<u64>,
+    job_id: Option<String>,
 ) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        mc_api::export(dir, edit, out, format, quality, width, fps)
+        mc_api::export(dir, edit, out, format, quality, width, fps, max_bytes, job_id)
     })
     .await
     .map_err(|e| format!("export thread: {e}"))?
@@ -627,12 +629,23 @@ fn main() {
             hud_set_config,
             hud_get_config
         ])
-        .on_window_event(|_window, event| {
+        .on_window_event(|window, event| {
             // Closing mid-recording used to kill the process while ffmpeg still
             // held the file open, leaving an unplayable master with no meta.json:
             // the take existed on disk and was invisible in the library.
-            if let tauri::WindowEvent::CloseRequested { .. } = event {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 mc_api::next_source_preview();
+                if mc_api::cancel_export_on_close() {
+                    api.prevent_close();
+                    let window = window.clone();
+                    tauri::async_runtime::spawn_blocking(move || {
+                        while mc_api::export_progress().active {
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                        }
+                        let _ = window.close();
+                    });
+                    return;
+                }
                 if mc_api::recording_active() {
                     mc_engine::mc_info!("app", "窗口关闭：先结束录制再退出");
                     match mc_api::record_stop() {

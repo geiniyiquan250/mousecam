@@ -744,6 +744,8 @@ select {
   color: var(--fg-dim, #8b96a8);
 }
 .frow > select, .frow > input[type=range] { width: 100%; }
+#exportModal [hidden], #exProgress.is-hidden, #exStop.is-hidden { display: none; }
+#exSizeLimit { min-width: 0; cursor: text; }
 .frow > em {
   font-style: normal;
   text-align: right;

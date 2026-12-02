@@ -131,7 +131,21 @@ fn dispatch(name: &str, args: &serde_json::Value) -> Result<serde_json::Value, S
         )?)),
         "source_preview" => Ok(s!(mc_api::source_preview(get_str(args, "dir"),
             get_u32(args, "height", 480), mc_api::next_source_preview())?)),
-        "export" => Ok(s!(mc_api::export(get_str(args, "dir"), get_str(args, "edit"), get_str(args, "out"), args.get("format").and_then(|v| v.as_str()).map(|x| x.to_string()), get_opt_i32(args, "quality"), get_opt_i32(args, "width"), get_opt_i32(args, "fps"))?)),
+        "export_cancel" => {
+            mc_api::export_cancel(args.get("jobId").and_then(|v| v.as_str()).map(str::to_string));
+            Ok(serde_json::Value::Null)
+        }
+        "export" => {
+            let limit = match args.get("maxBytes") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(v) => Some(v.as_u64().ok_or("体积上限必须是正整数字节数")?),
+            };
+            Ok(s!(mc_api::export(get_str(args, "dir"), get_str(args, "edit"), get_str(args, "out"),
+                args.get("format").and_then(|v| v.as_str()).map(str::to_string),
+                get_opt_i32(args, "quality"), get_opt_i32(args, "width"), get_opt_i32(args, "fps"),
+                limit, args.get("jobId").and_then(|v| v.as_str()).map(str::to_string),
+            )?))
+        }
         other => Err(format!("unknown command: {other}")),
     }
 }

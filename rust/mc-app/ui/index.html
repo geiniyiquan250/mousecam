@@ -252,7 +252,18 @@
             <option value="mov_prores">MOV · ProRes</option>
           </select>
         </label>
-        <label class="frow"><span>质量</span>
+        <label class="frow" id="exWebpModeRow" hidden><span>模式</span>
+          <select class="sel-mini" id="exWebpMode">
+            <option value="quality">手动质量</option>
+            <option value="limit">限制体积</option>
+          </select>
+        </label>
+        <label class="frow" id="exSizeRow" hidden><span>最大体积</span>
+          <input class="sel-mini" type="text" inputmode="decimal" id="exSizeLimit" value="5" aria-describedby="exSizeHint" />
+          <em>MB</em>
+        </label>
+        <div class="fhint" id="exSizeHint" hidden>1 MB = 1,000,000 字节。可能需要多次试编码。</div>
+        <label class="frow" id="exQualityRow"><span>质量</span>
           <input type="range" id="exQuality" min="10" max="32" step="1" value="18" />
           <em id="exQualityVal">18</em>
         </label>
@@ -280,6 +291,7 @@
           </select>
         </label>
         <div class="fhint" id="exHint">输出到素材目录下的 export.*</div>
+        <div class="fhint is-warn" id="exError" role="alert" hidden></div>
         <div class="ex-progress is-hidden" id="exProgress">
           <div class="ex-bar"><i id="exBarFill"></i></div>
           <div class="ex-line"><span id="exPercent">0%</span><span id="exFrames"></span></div>

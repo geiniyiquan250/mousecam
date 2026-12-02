@@ -588,40 +588,266 @@ pub fn still(dir: String, edit: String, frame: i32, max_w: u32, kind: String) ->
     }
 }
 
-/// Live state of a render, so the UI can show a bar and offer a cancel.
-static EXPORT_DONE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
-static EXPORT_TOTAL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
-static EXPORT_ACTIVE: AtomicBool = AtomicBool::new(false);
-static EXPORT_CANCEL: AtomicBool = AtomicBool::new(false);
+static RENDER_LOCK: Mutex<()> = Mutex::new(());
+static EXPORT_STATE: Mutex<Option<ProgressDto>> = Mutex::new(None);
 
-#[derive(Serialize)]
+#[derive(Clone, Default, Serialize)]
 pub struct ProgressDto {
     pub active: bool,
     pub done: i32,
     pub total: i32,
     /// "export" or "proxy" - the two share the counters but not the UI.
-    pub kind: String,
+    pub kind: &'static str,
+    pub job_id: Option<String>,
+    pub attempt: i32,
+    pub max_attempts: i32,
+    #[serde(skip)]
+    cancelled: bool,
 }
 
 pub fn export_progress() -> ProgressDto {
-    ProgressDto {
-        active: EXPORT_ACTIVE.load(Ordering::Relaxed),
-        done: EXPORT_DONE.load(Ordering::Relaxed),
-        total: EXPORT_TOTAL.load(Ordering::Relaxed),
-        kind: render_kind().lock().map(|k| k.clone()).unwrap_or_default(),
+    EXPORT_STATE.lock().unwrap().clone().unwrap_or_default()
+}
+
+pub fn export_cancel(job_id: Option<String>) {
+    if let Some(job) = EXPORT_STATE.lock().unwrap().as_mut() {
+        if job.job_id == job_id {
+            job.cancelled = true;
+        }
     }
 }
 
-/// Which long render is running, so the bar can say what it is doing.
-static RENDER_KIND: OnceLock<Mutex<String>> = OnceLock::new();
-
-fn render_kind() -> &'static Mutex<String> {
-    RENDER_KIND.get_or_init(|| Mutex::new(String::new()))
+pub fn cancel_export_on_close() -> bool {
+    if let Some(job) = EXPORT_STATE.lock().unwrap().as_mut() {
+        job.cancelled = true;
+        true
+    } else {
+        false
+    }
 }
 
-pub fn export_cancel() {
-    if EXPORT_ACTIVE.load(Ordering::Relaxed) {
-        EXPORT_CANCEL.store(true, Ordering::Relaxed);
+struct ExportJob;
+
+impl ExportJob {
+    fn new(kind: &'static str, job_id: Option<String>, max_attempts: i32) -> Self {
+        *EXPORT_STATE.lock().unwrap() = Some(ProgressDto {
+            active: true, kind, job_id, max_attempts, ..ProgressDto::default()
+        });
+        Self
+    }
+
+    fn progress(&self, attempt: i32, done: i32, total: i32) -> bool {
+        let mut state = EXPORT_STATE.lock().unwrap();
+        let job = state.as_mut().unwrap();
+        job.attempt = attempt;
+        job.done = done;
+        job.total = total;
+        !job.cancelled
+    }
+
+    fn save(&self, from: &std::path::Path, to: &std::path::Path) -> Result<(), String> {
+        let state = EXPORT_STATE.lock().unwrap();
+        if state.as_ref().unwrap().cancelled {
+            return Err("导出已取消".into());
+        }
+        std::fs::rename(from, to).map_err(|e| format!("保存 WebP 失败: {e}"))
+    }
+
+    fn cancelled(&self) -> bool {
+        EXPORT_STATE.lock().unwrap().as_ref().unwrap().cancelled
+    }
+}
+
+impl Drop for ExportJob {
+    fn drop(&mut self) {
+        *EXPORT_STATE.lock().unwrap() = None;
+    }
+}
+
+const WEBP_MAX_ATTEMPTS: i32 = 7;
+
+struct WebpTrials(PathBuf);
+
+impl WebpTrials {
+    fn new(out: &std::path::Path) -> Result<Self, String> {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?.as_nanos();
+        let dir = out.with_file_name(format!(".mousecam-webp-{}-{stamp}", std::process::id()));
+        std::fs::create_dir(&dir).map_err(|e| format!("创建 WebP 暂存目录失败: {e}"))?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self, slot: usize) -> PathBuf {
+        self.0.join(if slot == 0 { "a.webp" } else { "b.webp" })
+    }
+}
+
+impl Drop for WebpTrials {
+    fn drop(&mut self) {
+        for slot in 0..2 {
+            let _ = std::fs::remove_file(self.path(slot));
+        }
+        let _ = std::fs::remove_dir(&self.0);
+    }
+}
+
+fn webp_size(path: &std::path::Path) -> Result<u64, String> {
+    let bytes = path.metadata().map_err(|e| format!("无法读取 WebP 文件体积: {e}"))?.len();
+    if bytes == 0 {
+        return Err("WebP 编码产生了空文件".into());
+    }
+    Ok(bytes)
+}
+
+fn webp_under_limit(
+    out: &std::path::Path,
+    max_bytes: u64,
+    job: &ExportJob,
+    mut render: impl FnMut(&std::path::Path, i32, i32) -> Result<mc_engine::render::RenderSummary, String>,
+) -> Result<(mc_engine::render::RenderSummary, u64), String> {
+    let files = WebpTrials::new(out)?;
+    let mut best = None;
+    let mut smallest = u64::MAX;
+    let mut slot = 0;
+    // CRF 8..10 all map to quality 95. Smaller CRF means higher quality.
+    // ponytail: search the quality boundary heuristically; exhaustive search
+    // is needed to guarantee the best result when file sizes are nonmonotone.
+    let (mut lo, mut hi) = (10, 40);
+    for attempt in 1..=WEBP_MAX_ATTEMPTS {
+        if lo > hi {
+            break;
+        }
+        let crf = match attempt {
+            1 => lo,
+            2 => hi,
+            _ => (lo + hi) / 2,
+        };
+        if !job.progress(attempt, 0, 0) {
+            return Err("导出已取消".into());
+        }
+        let trial = files.path(slot);
+        let summary = render(&trial, crf, attempt)?;
+        let bytes = webp_size(&trial)?;
+        smallest = smallest.min(bytes);
+        if bytes <= max_bytes {
+            best = Some((slot, summary));
+            slot ^= 1;
+            hi = crf - 1;
+        } else if attempt == 2 {
+            // Both ends exceeded the limit. Still probe intermediate settings.
+            hi = crf - 1;
+        } else {
+            lo = crf + 1;
+        }
+    }
+    if job.cancelled() {
+        return Err("导出已取消".into());
+    }
+    let (slot, mut summary) = best.ok_or_else(|| format!(
+        "当前宽度和帧率下，本次未找到达标的 WebP。已试最小 {smallest} 字节，上限 {max_bytes} 字节。可降低宽度或帧率，或提高上限。"
+    ))?;
+    let from = files.path(slot);
+    let bytes = webp_size(&from)?;
+    if bytes > max_bytes {
+        return Err("成品超过体积上限，未保存".into());
+    }
+    job.save(&from, out)?;
+    summary.out_path = out.to_path_buf();
+    Ok((summary, bytes))
+}
+
+#[cfg(test)]
+mod webp_limit_tests {
+    use super::*;
+    use mc_engine::render::RenderSummary;
+
+    #[test]
+    fn capped_webp_keeps_best_complete_candidate_and_preserves_existing_output_on_error() {
+        let _lock = RENDER_LOCK.lock().unwrap();
+        let dir = WebpTrials::new(&std::env::temp_dir().join("export.webp")).unwrap();
+        let out = dir.path(0);
+        std::fs::write(&out, b"existing").unwrap();
+        let job = ExportJob::new("export", Some("test".into()), WEBP_MAX_ATTEMPTS);
+        let fake = |path: &std::path::Path, q, _| {
+            std::fs::write(path, vec![q as u8; (50 - q) as usize]).unwrap();
+            Ok(RenderSummary { frames: 3, duration: 0.3, elapsed: 0.0, out_path: path.into() })
+        };
+        assert!(webp_under_limit(&out, 9, &job, fake).is_err());
+        assert_eq!(std::fs::read(&out).unwrap(), b"existing");
+        export_cancel(Some("older-job".into()));
+        let (_, size) = webp_under_limit(&out, 24, &job, fake).unwrap();
+        assert_eq!(size, 24);
+        assert_eq!(std::fs::read(&out).unwrap(), vec![26; 24]);
+        let cancel_late = |path: &std::path::Path, q, attempt| {
+            let result = fake(path, q, attempt);
+            export_cancel(Some("test".into()));
+            result
+        };
+        assert!(webp_under_limit(&out, 40, &job, cancel_late).err().unwrap().contains("取消"));
+        drop(job);
+        let job = ExportJob::new("export", Some("test".into()), WEBP_MAX_ATTEMPTS);
+        let cancel_on_last_attempt = |path: &std::path::Path, q, attempt| {
+            let result = fake(path, q, attempt);
+            if attempt == WEBP_MAX_ATTEMPTS {
+                export_cancel(Some("test".into()));
+            }
+            result
+        };
+        assert!(webp_under_limit(&out, 9, &job, cancel_on_last_attempt).err().unwrap().contains("取消"));
+        assert_eq!(std::fs::read(&out).unwrap(), vec![26; 24]);
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn measured_webp_limit_uses_the_encoded_file() {
+        use mc_engine::{clip::ClipInfo, ffmpeg::VideoFormat, IRect};
+        use std::{os::windows::process::CommandExt, process::Command};
+        let Some(ffmpeg) = find_ffmpeg() else { return };
+        let _lock = RENDER_LOCK.lock().unwrap();
+        let dir = WebpTrials::new(&std::env::temp_dir().join("export.webp")).unwrap();
+        let master = dir.path(1).with_extension("mp4");
+        let generated = Command::new(&ffmpeg).creation_flags(0x0800_0000)
+            .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=128x72:rate=10:duration=2",
+                "-c:v", "libx264", "-threads", "1", "-pix_fmt", "yuv420p"])
+            .arg(&master).output().unwrap();
+        assert!(generated.status.success(), "{}", String::from_utf8_lossy(&generated.stderr));
+        let clip = ClipInfo {
+            dir: dir.0.clone(), master: master.clone(), pointer_in_master: true,
+            mon: IRect::new(0, 0, 128, 72), fps: 10, frame_count: 20, duration: 2.0,
+            track: vec![], frame_ticks: vec![],
+        };
+        let settings = Settings { out_width: 128, fps: 10, ..Settings::default() };
+        let edit = parse_edit("trim 0.2 1.8\nspeed 0.4 1.6 2");
+        let render = |path: &std::path::Path, crf, progress: &mut dyn FnMut(i32, i32) -> bool| {
+            mc_engine::render_clip(&clip, &ffmpeg, path, &settings, &edit, VideoFormat::WebPAnim,
+                crf, progress)
+        };
+        let reference = dir.path(1);
+        let high = render(&reference, 10, &mut |_, _| true).unwrap();
+        let upper = webp_size(&reference).unwrap();
+        let out = dir.path(0);
+        let job = ExportJob::new("export", None, WEBP_MAX_ATTEMPTS);
+        let mut complete = |path: &std::path::Path, q, _| render(path, q, &mut |_, _| true);
+        let (saved, bytes) = webp_under_limit(&out, upper, &job, &mut complete).unwrap();
+        assert_eq!((saved.frames, bytes), (high.frames, upper));
+        assert_eq!(std::fs::read(&out).unwrap(), std::fs::read(&reference).unwrap());
+        let (_, reduced) = webp_under_limit(&out, upper - 1, &job, &mut complete).unwrap();
+        assert!(reduced < upper);
+        let mut end_checks = 0;
+        let stopped = render(&reference, 10, &mut |done, total| {
+            if done == total { end_checks += 1; }
+            end_checks < 2
+        });
+        assert!(stopped.err().unwrap().contains("取消"));
+        assert!(!reference.exists());
+        let mut truncated = clip;
+        truncated.frame_count += 5;
+        truncated.duration += 0.5;
+        let broken = mc_engine::render_clip(&truncated, &ffmpeg, &reference, &settings,
+            &parse_edit(""), VideoFormat::WebPAnim, 10, |_, _| true);
+        assert!(broken.err().unwrap().contains("未完成"));
+        assert!(!reference.exists());
+        std::fs::remove_file(master).unwrap();
     }
 }
 
@@ -712,13 +938,23 @@ pub fn export(
     quality: Option<i32>,
     width: Option<i32>,
     fps: Option<i32>,
+    max_bytes: Option<u64>,
+    job_id: Option<String>,
 ) -> Result<String, String> {
+    let fmt = mc_engine::ffmpeg::VideoFormat::parse(format.as_deref().unwrap_or_default());
+    let is_webp = fmt == mc_engine::ffmpeg::VideoFormat::WebPAnim;
+    if let Some(bytes) = max_bytes {
+        if !is_webp || bytes == 0 || bytes > 9_007_199_254_740_991 {
+            return Err("WebP 体积上限必须是有效的正字节数".into());
+        }
+    }
+    let _render = RENDER_LOCK.try_lock().map_err(|_| "已有导出或代理生成任务")?;
+    let job = ExportJob::new("export", job_id, if max_bytes.is_some() { WEBP_MAX_ATTEMPTS } else { 1 });
     mc_engine::mc_info!("export", "{} -> {} format={:?}", dir, out, format);
     let clip = load_clip(std::path::Path::new(&dir))?;
     let ff = find_ffmpeg().ok_or("找不到 ffmpeg.exe")?;
     let (mut s, e) = build_settings(&dir, &edit)?;
 
-    let fmt = mc_engine::ffmpeg::VideoFormat::parse(&format.unwrap_or_default());
     let crf = quality.unwrap_or(18).clamp(8, 40);
     let output_width = width.filter(|w| *w >= 64);
     s.output_size_for_width(output_width.unwrap_or(s.out_width))?;
@@ -733,31 +969,32 @@ pub fn export(
     } else {
         PathBuf::from(out)
     };
-    EXPORT_DONE.store(0, Ordering::Relaxed);
-    EXPORT_TOTAL.store(0, Ordering::Relaxed);
-    EXPORT_CANCEL.store(false, Ordering::Relaxed);
-    if let Ok(mut k) = render_kind().lock() {
-        *k = "export".into();
-    }
-    EXPORT_ACTIVE.store(true, Ordering::Relaxed);
-    let rendered = mc_engine::render::render_clip_range(
-        &clip,
-        &ff,
-        &out_path,
-        &s,
-        &e,
-        fmt,
-        crf,
-        mc_engine::render::FrameRange::ALL,
-        output_width,
-        |done, total| {
-            EXPORT_DONE.store(done, Ordering::Relaxed);
-            EXPORT_TOTAL.store(total, Ordering::Relaxed);
-            !EXPORT_CANCEL.load(Ordering::Relaxed)
-        },
-    );
-    EXPORT_ACTIVE.store(false, Ordering::Relaxed);
-    let sum = rendered?;
+    let render = |path: &std::path::Path, q, attempt| {
+        mc_engine::render::render_clip_range(&clip, &ff, path, &s, &e, fmt, q,
+            mc_engine::render::FrameRange::ALL, output_width,
+            |done, total| job.progress(attempt, done, total))
+    };
+    let (sum, bytes) = if let Some(limit) = max_bytes {
+        if !out_path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("webp")) {
+            return Err("限定体积的输出文件须使用 .webp 扩展名".into());
+        }
+        let identify = || -> Result<_, String> {
+            let m = clip.master.metadata().map_err(|e| format!("读取原片信息失败: {e}"))?;
+            Ok((m.len(), m.modified().map_err(|e| e.to_string())?))
+        };
+        let source = identify()?;
+        let (sum, bytes) = webp_under_limit(&out_path, limit, &job, |path, q, attempt| {
+            if identify()? != source { return Err("原片已变化，请重新导出".into()); }
+            let sum = render(path, q, attempt)?;
+            if identify()? != source { return Err("原片已变化，请重新导出".into()); }
+            Ok(sum)
+        })?;
+        (sum, Some(bytes))
+    } else {
+        let sum = render(&out_path, crf, 1)?;
+        let bytes = if is_webp { Some(webp_size(&sum.out_path)?) } else { None };
+        (sum, bytes)
+    };
 
     // The frames were written without sound (`FrameWriter` pipes raw video), so
     // the take's audio has to be attached afterwards - otherwise trimming or
@@ -773,7 +1010,7 @@ pub fn export(
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
     // Animated GIF and WebP have no audio stream to mux into.
-    if !audio.is_empty() && ext != "gif" && ext != "webp" {
+    if !audio.is_empty() && !is_webp && ext != "gif" && ext != "webp" {
         // The sound follows the same timeline as the picture: every kept range
         // is cut from its own start, and a speed region stretches that piece the
         // way the frames were stretched. Without an edit this stays None and the
@@ -817,13 +1054,17 @@ pub fn export(
     }
     // The size is read off the finished file, so it includes the audio muxed
     // after rendering and is the number the user sees in Explorer.
-    let size = std::fs::metadata(&sum.out_path).map(|m| m.len()).unwrap_or(0);
+    let size = if let Some(bytes) = bytes {
+        format!("{:.3} MB（{bytes} 字节）", bytes as f64 / 1_000_000.0)
+    } else {
+        human_size(std::fs::metadata(&sum.out_path).map(|m| m.len()).unwrap_or(0))
+    };
     Ok(format!(
         "{}  ({} 帧 / {:.1}s / {})",
         sum.out_path.display(),
         sum.frames,
         sum.duration,
-        human_size(size)
+        size
     ))
 }
 
@@ -1300,6 +1541,7 @@ pub fn render_proxy_segment(
     from_sec: f64,
     to_sec: f64,
 ) -> Result<String, String> {
+    let _render = RENDER_LOCK.try_lock().map_err(|_| "已有导出或代理生成任务")?;
     let clip = load_clip(std::path::Path::new(&dir))?;
     let ff = find_ffmpeg().ok_or("找不到 ffmpeg.exe")?;
     let (s, e) = build_settings(&dir, &edit)?;
@@ -1321,13 +1563,7 @@ pub fn render_proxy_segment(
         }
     }
 
-    EXPORT_DONE.store(0, Ordering::Relaxed);
-    EXPORT_TOTAL.store(0, Ordering::Relaxed);
-    EXPORT_CANCEL.store(false, Ordering::Relaxed);
-    if let Ok(mut k) = render_kind().lock() {
-        *k = "proxy".into();
-    }
-    EXPORT_ACTIVE.store(true, Ordering::Relaxed);
+    let job = ExportJob::new("proxy", None, 1);
     let rendered = mc_engine::render::render_clip_range(
         &clip,
         &ff,
@@ -1338,18 +1574,14 @@ pub fn render_proxy_segment(
         30,
         mc_engine::render::FrameRange { start, count },
         Some(output_width),
-        |done, total| {
-            EXPORT_DONE.store(done, Ordering::Relaxed);
-            EXPORT_TOTAL.store(total, Ordering::Relaxed);
-            !EXPORT_CANCEL.load(Ordering::Relaxed)
-        },
+        |done, total| job.progress(1, done, total),
     );
-    EXPORT_ACTIVE.store(false, Ordering::Relaxed);
     let sum = rendered?;
     Ok(format!("{}|{}", out.display(), sum.frames))
 }
 
 pub fn render_proxy(dir: String, edit: String, height: u32) -> Result<String, String> {
+    let _render = RENDER_LOCK.try_lock().map_err(|_| "已有导出或代理生成任务")?;
     let clip = load_clip(std::path::Path::new(&dir))?;
     let ff = find_ffmpeg().ok_or("找不到 ffmpeg.exe")?;
     let (s, e) = build_settings(&dir, &edit)?;
@@ -1358,13 +1590,7 @@ pub fn render_proxy(dir: String, edit: String, height: u32) -> Result<String, St
     let out = PathBuf::from(&dir).join("proxy.mp4");
     // A long take takes minutes here, so it reports progress and can be
     // cancelled the same way an export can.
-    EXPORT_DONE.store(0, Ordering::Relaxed);
-    EXPORT_TOTAL.store(0, Ordering::Relaxed);
-    EXPORT_CANCEL.store(false, Ordering::Relaxed);
-    if let Ok(mut k) = render_kind().lock() {
-        *k = "proxy".into();
-    }
-    EXPORT_ACTIVE.store(true, Ordering::Relaxed);
+    let job = ExportJob::new("proxy", None, 1);
     let rendered = mc_engine::render::render_clip_range(
         &clip,
         &ff,
@@ -1375,13 +1601,8 @@ pub fn render_proxy(dir: String, edit: String, height: u32) -> Result<String, St
         30,
         mc_engine::render::FrameRange::ALL,
         Some(output_width),
-        |done, total| {
-            EXPORT_DONE.store(done, Ordering::Relaxed);
-            EXPORT_TOTAL.store(total, Ordering::Relaxed);
-            !EXPORT_CANCEL.load(Ordering::Relaxed)
-        },
+        |done, total| job.progress(1, done, total),
     );
-    EXPORT_ACTIVE.store(false, Ordering::Relaxed);
     rendered?;
     Ok(out.display().to_string())
 }

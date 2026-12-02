@@ -276,6 +276,11 @@ pub fn render_clip_range(
         out_w, out_h, s.zoom, s.speed_expand, s.smooth, s.follow_hz
     ));
 
+    let total = src_of_out.len() as i32;
+    if !progress(0, total) {
+        return Err("导出已取消".into());
+    }
+
     // A segment starts partway in; seeking the decoder there instead of reading
     // and discarding everything before it is what makes per-segment baking
     // worth doing at all.
@@ -311,14 +316,6 @@ pub fn render_clip_range(
     let t0 = Instant::now();
     let mut written = 0i32;
     let mut src_cur = 0i32;
-    // Announce the extent before the first frame: until this lands the UI can
-    // only say "starting", and on a long take that is the whole first minute.
-    if !progress(0, src_of_out.len() as i32) {
-        writer.abort();
-        let _ = std::fs::remove_file(out);
-        return Err("导出已取消".into());
-    }
-    let total = src_of_out.len() as i32;
 
     for k in 0..total {
         let target = src_of_out[k as usize];
@@ -425,7 +422,8 @@ pub fn render_clip_range(
         }
     }
 
-    let (code, why) = writer.finish();
+    let finished = writer.finish_cancellable(|| progress(written, total));
+    let (code, why) = finished.inspect_err(|_| { let _ = std::fs::remove_file(out); })?;
     let elapsed = t0.elapsed().as_secs_f64();
     if code != 0 {
         log_line(&format!("ffmpeg exited with code {code}: {why}"));
@@ -436,6 +434,10 @@ pub fn render_clip_range(
         } else {
             format!("编码器异常退出 ({code}): {why}")
         });
+    }
+    if written != total && fmt == VideoFormat::WebPAnim {
+        let _ = std::fs::remove_file(out);
+        return Err(format!("WebP 导出未完成（{written}/{total} 帧）"));
     }
 
     Ok(RenderSummary {

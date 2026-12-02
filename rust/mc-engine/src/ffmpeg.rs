@@ -287,6 +287,23 @@ impl FrameWriter {
         self.done = true;
         (code, self.tail())
     }
+
+    pub fn finish_cancellable(mut self, mut keep_going: impl FnMut() -> bool) -> Result<(i32, String), String> {
+        drop(self.stdin.take());
+        loop {
+            if !keep_going() {
+                self.abort();
+                return Err("导出已取消".into());
+            }
+            match self.child.try_wait().map_err(|e| format!("等待编码器失败: {e}"))? {
+                Some(status) => {
+                    self.done = true;
+                    return Ok((status.code().unwrap_or(-1), self.tail()));
+                }
+                None => std::thread::sleep(std::time::Duration::from_millis(50)),
+            }
+        }
+    }
 }
 
 impl Drop for FrameWriter {

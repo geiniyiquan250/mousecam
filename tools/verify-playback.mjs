@@ -83,3 +83,46 @@ assert.equal(piece[1].o, 4);
 assert.equal(piece[1].b - piece[1].a, 4);
 
 console.log('PASS: preview clock matches the export timeline (speed + trim mapping)');
+
+// Drive the real transport controls with a deterministic media clock.
+let now = 1000, serial = 0, pending = new Map(), seeks = 0, stillJobs = 0;
+const master = { readyState: 4, playbackRate: 1, seeking: false, time: 0,
+  get currentTime() { return this.time; }, set currentTime(t) { seeks++; this.time = t; },
+  play() { return Promise.resolve(); }, pause() {} };
+const idle = { pause() {}, classList: { contains() { return false; } }, style: {} };
+Object.assign(sandbox, {
+  $: id => id === 'viewVideo' ? master : idle, activeProxyEl: () => idle,
+  performance: { now: () => now }, outputFps: () => 30, clearInterval() {},
+  requestAnimationFrame: fn => { pending.set(++serial, fn); return serial; },
+  cancelAnimationFrame: id => pending.delete(id), drawLeft() {}, drawRight() {}, drawTimeline() {},
+  runStillQueue: () => { stillJobs++; }, maxPlaybackRate: () => 16,
+});
+Object.assign(state, { useVideo: true, previewHeight: 480, proxySegs: [], frame: 0,
+  bake: { fps: 30, frames: 600 }, trims: [{ a: 0, b: 4 }, { a: 8, b: 20 }],
+  speeds: [{ a: 2, b: 4, speed: 4 }, { a: 2, b: 4, speed: 2 }] });
+vm.runInContext('let playTimer=0, playOutT=0, playOutStart=0, playOutAtStart=0;', sandbox);
+vm.runInContext(grab('pieceAt', 'maxPlaybackRate'), sandbox);
+vm.runInContext(source.slice(source.indexOf('let playRaf ='), source.indexOf('let lastRestart =')), sandbox);
+vm.runInContext(grab('seekVideos', 'queueProxySync'), sandbox);
+vm.runInContext(source.slice(source.indexOf('function scheduleStill()'), source.indexOf('// Bakes the still for one source frame')), sandbox);
+for (let i = 0; i < 10; i++) { sandbox.startPlayback(); sandbox.stopPlayback(); }
+assert.equal(pending.size, 0);
+sandbox.startPlayback();
+const frameTick = t => {
+  assert.equal(pending.size, 1, 'one animation loop across repeated toggles');
+  const [id, fn] = pending.entries().next().value;
+  pending.delete(id); now += 16; master.time = t; fn();
+};
+frameTick(2.01); assert.equal(master.playbackRate, 8);
+frameTick(3); assert.equal(state.frame, 90);
+frameTick(4.01); assert.equal(master.currentTime, 8); assert.equal(master.playbackRate, 1);
+sandbox.stopPlayback();
+const before = seeks;
+master.seeking = true;
+for (const f of [22, 130, 47]) { state.frame = f; sandbox.scheduleStill(); }
+assert.equal(seeks, before, 'a drag must not restart a pending decode');
+master.seeking = false;
+sandbox.seekVideos(state.frame / 30);
+assert.equal(master.currentTime, 47 / 30);
+assert.equal(stillJobs, 0, 'both panes can reuse the decoded video');
+console.log('PASS: one playback loop, latest scrub target, shared video, stacked 8x playback and trim gaps');

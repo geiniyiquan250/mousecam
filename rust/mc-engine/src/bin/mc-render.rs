@@ -210,8 +210,13 @@ fn main() {
         None => Default::default(),
     };
 
-    edit.cam.apply(&mut settings);
-    cli.apply(&mut settings);
+    if let Err(e) = edit.cam.apply(&mut settings)
+        .and_then(|_| cli.apply(&mut settings))
+        .and_then(|_| settings.output_size())
+    {
+        eprintln!("参数无效: {e}");
+        std::process::exit(1);
+    }
 
     let ffmpeg = match find_ffmpeg() {
         Some(f) => f,

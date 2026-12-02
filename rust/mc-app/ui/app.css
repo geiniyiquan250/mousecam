@@ -204,6 +204,12 @@ html, body {
 .vp-head .chip { white-space: nowrap; }
 .vp-head .head-btn,
 .vp-head .sel-mini { white-space: nowrap; }
+#qualityStatus:empty, #btnProxy.is-hidden,
+#proxyProgress.is-hidden, #proxyPercent.is-hidden { display: none; }
+.vp:has(#previewQuality) { container-type: inline-size; }
+@container (max-width: 430px) {
+  .vp-head #expandInfo, .vp-head #cropInfo { display: none; }
+}
 #recMonitor { max-width: 210px; }
 .vp-title {
   color: var(--text-2);
@@ -415,6 +421,22 @@ html, body {
   gap: 10px;
   height: 28px;
 }
+.row-aspect { height: auto; min-height: 28px; align-items: start; }
+.row-aspect > .row-label { padding-top: 5px; }
+.aspect-custom { display: flex; gap: 10px; margin-top: 6px; }
+.aspect-custom.is-hidden { display: none; }
+.aspect-custom label { display: flex; align-items: center; gap: 5px; min-width: 0; flex: 1; font-size: 11px; }
+.aspect-custom input {
+  width: 100%; min-width: 0; padding: 4px; color: var(--text);
+  background: var(--surface-2); border: 1px solid var(--line); border-radius: 4px;
+}
+.aspect-custom input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.aspect-custom input[aria-invalid="true"] { border-color: #ef8484; }
+.aspect-custom input:disabled, .row select:disabled { opacity: .5; cursor: default; }
+.aspect-error, .aspect-size { display: block; margin-top: 4px; font-size: 10px; }
+.aspect-error { color: #ef8484; }
+.aspect-error:empty { display: none; }
+.aspect-size { color: var(--text-2); }
 .row-label {
   font-size: 11.5px;
   color: var(--text-2);

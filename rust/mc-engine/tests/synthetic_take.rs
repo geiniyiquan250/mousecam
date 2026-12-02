@@ -38,19 +38,21 @@ fn synthetic_take_is_self_describing() {
     let mut settings = Settings::default();
     settings.fps = 30;
     settings.out_width = 640;
+    settings.aspect_idx = mc_engine::settings::CUSTOM_ASPECT;
+    settings.custom_aspect = [2.39, 1.0];
 
     let cfg = RecorderConfig {
         mon: IRect::new(0, 0, 1280, 720),
         out_root: root.clone(),
         settings,
-        record_master: false,
+        record_master: true,
         synthetic: true,
         audio_system: false,
         audio_mic: false,
         ..RecorderConfig::default()
     };
 
-    let rec = match Recorder::start(cfg, ffmpeg) {
+    let rec = match Recorder::start(cfg, ffmpeg.clone()) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("skipped: recorder did not start ({e})");
@@ -63,6 +65,10 @@ fn synthetic_take_is_self_describing() {
 
     // A take nobody can load is a take that was lost, so start there.
     let clip = mc_engine::clip::load_clip(&out_dir).expect("meta.json should load back");
+    let restored = mc_engine::clip::settings_from_meta(&out_dir).expect("custom aspect metadata");
+    assert_eq!(restored.aspect_idx, mc_engine::settings::CUSTOM_ASPECT);
+    assert_eq!(restored.custom_aspect, [2.39, 1.0]);
+    assert_eq!(restored.output_size().unwrap(), (640, 268));
     assert!(clip.frame_count > 0, "no frames recorded");
     assert!(
         (clip.duration - sum.duration).abs() < 0.25,
@@ -117,5 +123,37 @@ fn synthetic_take_is_self_describing() {
     let size = std::fs::metadata(&camera).map(|m| m.len()).unwrap_or(0);
     assert!(size > 10_000, "camera.mp4 is {size} bytes");
 
+    // Real encodes exercise the output-size override; their camera paths must
+    // match even when the proxy is half the size or only covers a segment.
+    let rects = root.join("rects.csv");
+    std::env::set_var("MC_DUMP_RECTS", &rects);
+    let edit = mc_engine::EditList::default();
+    let full = root.join("export.mp4");
+    let rendered = mc_engine::render_clip(&clip, &ffmpeg, &full, &restored, &edit,
+        mc_engine::ffmpeg::VideoFormat::Mp4H264, 28, |_, _| true).unwrap();
+    assert_eq!(rendered.frames, clip.frame_count);
+    let expected_rects = std::fs::read_to_string(&rects).unwrap();
+    for (name, range) in [("proxy.mp4", mc_engine::render::FrameRange::ALL),
+        ("segment.mp4", mc_engine::render::FrameRange { start: 2, count: 4 })]
+    {
+        let out = root.join(name);
+        let result = mc_engine::render::render_clip_range(&clip, &ffmpeg, &out,
+            &restored, &edit, mc_engine::ffmpeg::VideoFormat::Mp4H264, 28, range,
+            Some(320), |_, _| true).unwrap();
+        assert!(result.frames > 0);
+        assert_eq!(std::fs::read_to_string(&rects).unwrap(), expected_rects);
+        use std::os::windows::process::CommandExt;
+        let info = std::process::Command::new(&ffmpeg).creation_flags(0x08000000)
+            .args(["-hide_banner", "-i"]).arg(&out).output().unwrap();
+        assert!(String::from_utf8_lossy(&info.stderr).contains("320x134"));
+    }
+    std::env::remove_var("MC_DUMP_RECTS");
+
+    if std::env::var_os("MC_KEEP_TEST_TAKE").is_some() {
+        println!("test take retained: {}", root.display());
+        return;
+    }
+    assert!(root.canonicalize().unwrap().starts_with(
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).canonicalize().unwrap()));
     let _ = std::fs::remove_dir_all(&root);
 }

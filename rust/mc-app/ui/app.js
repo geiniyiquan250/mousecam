@@ -75,7 +75,6 @@ const state = {
   bake: null,          // { frames, fps, duration, mon, path, ticks }
   frame: 0,
   playing: false,
-  playing_rafs: 0,
   zoom: 0,
   tlPan: null,          // left edge in seconds once the user pans by hand
   dragHint: null,       // {t} while a trim handle is being dragged
@@ -94,6 +93,8 @@ const state = {
     cs: 60,
     clk: 1,
     aspect: 0,
+    aspect_w: 16,
+    aspect_h: 9,
     width: 1080,
   },
   stillInFlight: false,
@@ -126,10 +127,12 @@ const state = {
   proxyReady: false,
   proxyStale: false,
   useVideo: false,
+  previewHeight: 480,
   // Baked proxy segments, in output seconds: [{start, duration, path}]. The
   // proxy is built around the playhead rather than end to end, so only part of
   // a long take is normally ready.
   proxySegs: [],
+  proxyManifest: null,
   proxySeg: null,       // the segment the active element is playing
   proxyActive: 'a',     // which <video> is showing: 'a' or 'b'
   proxyBaking: null,    // {from, to} while a segment is being rendered
@@ -160,6 +163,12 @@ function loadSavedParams() {
       if (typeof e[k] === 'number' && Number.isFinite(e[k])) state.edit[k] = e[k];
     }
   }
+  try {
+    outputSize(state.edit);
+  } catch (e) {
+    for (const k of ['aspect', 'aspect_w', 'aspect_h', 'width']) state.edit[k] = DEFAULTS[k];
+    toast('已忽略无效的画面比例记忆：' + e.message, 4000);
+  }
 }
 
 function saveParams() {
@@ -176,6 +185,33 @@ const ASPECTS = [
   ['21:9', 21 / 9],
   ['3:2', 3 / 2],
 ];
+const CUSTOM_ASPECT = ASPECTS.length;
+
+function outputSize(e, width = e.width) {
+  if (!Number.isInteger(e.aspect) || e.aspect < 0 || e.aspect > CUSTOM_ASPECT) {
+    throw new Error('未知画面比例');
+  }
+  let h;
+  if (e.aspect === CUSTOM_ASPECT) {
+    if (![e.aspect_w, e.aspect_h].every((v) => Number.isFinite(v) && v > 0)) {
+      throw new Error('比例的宽和高必须是正数');
+    }
+    const ratio = e.aspect_w / e.aspect_h;
+    if (!Number.isFinite(ratio) || !Number.isFinite(Math.fround(ratio)) || Math.fround(ratio) <= 0) {
+      throw new Error('自定义比例超出支持范围');
+    }
+    h = Math.round(width / ratio);
+  } else {
+    h = Math.round(Math.fround(Math.fround(width) / Math.fround(ASPECTS[e.aspect][1])));
+  }
+  if (!Number.isInteger(width) || width < 16 || width > 8192 || !Number.isFinite(h) || h < 16 || h > 8192) {
+    throw new Error('输出宽高须在 16～8192 像素之间，请调整宽度或比例');
+  }
+  const w = width & ~1;
+  h &= ~1;
+  if (w * h > 16777216) throw new Error('输出总像素不能超过 16,777,216，请减小宽度或调整比例');
+  return [w, h];
+}
 
 /* ---------------- utils ---------------- */
 function tc(t) {
@@ -207,6 +243,7 @@ function editText() {
     `cs ${e.cs}`,
     `clk ${e.clk ? 1 : 0}`,
     `aspect ${e.aspect}`,
+    `aspect_custom ${e.aspect_w} ${e.aspect_h}`,
     `width ${e.width}`,
   ];
   for (const t of state.trims) lines.push(`trim ${t.a.toFixed(3)} ${t.b.toFixed(3)}`);
@@ -223,6 +260,8 @@ function fmtRecTime(sec) {
 
 function setRecording(on) {
   state.recording = on;
+  syncAspectControls();
+  $('clipSel').disabled = on || !!state.clipLoading;
   const orb = $('recOrb');
   orb.classList.toggle('is-recording', on);
   $('recTime').classList.toggle('is-recording-time', on);
@@ -293,9 +332,10 @@ async function restoreHudAfterRecording() {
 }
 
 async function toggleRecord() {
-  if (state.proxyBusy) return;
+  if (state.proxyBusy || state.clipLoading) return;
   state.lastToggle = Date.now();
   if (!state.recording) {
+    if (!commitAspectDrafts()) return;
     try {
       await restoreHudAfterRecording();
       $('recWarn').textContent = '';
@@ -527,17 +567,7 @@ $('hudToggle').onclick = async () => {
   }
 };
 
-$('recReset').onclick = async () => {
-  state.edit = { ...DEFAULTS };
-  buildParams('paramsGrid');
-  buildParams('recParamsGrid');
-  if (state.recPreviewOn) {
-    invoke('preview_set_params', { edit: editText() }).catch(() => {});
-  }
-  await rebake();
-  drawLeft();
-  scheduleStill();
-};
+$('recReset').onclick = resetParams;
 
 function fitInside(cw, ch, iw, ih) {
   let w = cw, h = w * (ih / iw);
@@ -701,6 +731,7 @@ function moveGlider(btn) {
 
 document.querySelectorAll('.tab').forEach((btn) => {
   btn.onclick = () => {
+    if (!commitAspectDrafts()) return;
     document.querySelectorAll('.tab').forEach((b) => b.classList.remove('is-active'));
     btn.classList.add('is-active');
     moveGlider(btn);
@@ -716,7 +747,7 @@ document.querySelectorAll('.tab').forEach((btn) => {
 const PARAMS = [
   { key: 'zoom', label: '视口缩放', min: 0.5, max: 3, step: 0.01, fmt: (v) => v.toFixed(2) + '×' },
   { key: 'width', label: '宽度', type: 'select', options: [[854, '854'], [1080, '1080'], [1280, '1280'], [1440, '1440'], [1920, '1920']] },
-  { key: 'aspect', label: '画面比例', type: 'select', options: ASPECTS.map((a, i) => [i, a[0]]) },
+  { key: 'aspect', label: '画面比例', type: 'select', options: [...ASPECTS.map((a, i) => [i, a[0]]), [CUSTOM_ASPECT, '自定义']] },
   { key: 'expand', label: '快移放大', min: 1, max: 3, step: 0.05, fmt: (v) => v.toFixed(2) + '×' },
   { key: 'threshold', label: '触发阈值', min: 200, max: 6000, step: 50, fmt: (v) => Math.round(v) + ' px/s' },
   { key: 'smooth', label: '平滑系数', min: 0, max: 100, step: 1, fmt: (v) => Math.round(v) },
@@ -728,6 +759,111 @@ const PARAMS = [
   { key: 'clk', label: '点击强调', type: 'check' },
 ];
 
+function buildAspectFields(wrap) {
+  const group = document.createElement('div');
+  group.className = 'aspect-custom';
+  const inputs = ['aspect_w', 'aspect_h'].map((key, i) => {
+    const label = document.createElement('label');
+    label.textContent = i === 0 ? '宽' : '高';
+    const input = document.createElement('input');
+    input.type = 'number';
+    input.step = 'any';
+    input.min = '0';
+    input.required = true;
+    input.dataset.aspectPart = key;
+    input.setAttribute('aria-label', i === 0 ? '自定义比例宽' : '自定义比例高');
+    label.appendChild(input);
+    group.appendChild(label);
+    return input;
+  });
+  const error = document.createElement('span');
+  error.className = 'aspect-error';
+  error.setAttribute('role', 'alert');
+  const reset = () => {
+    inputs.forEach((el) => {
+      el.value = state.edit[el.dataset.aspectPart];
+      el.removeAttribute('aria-invalid');
+    });
+    delete group.dataset.dirty;
+    error.textContent = '';
+  };
+  group.commit = () => {
+    if (!group.isConnected || !group.dataset.dirty) return true;
+    if (state.edit.aspect !== CUSTOM_ASPECT || state.recording || state.clipLoading) {
+      reset();
+      return true;
+    }
+    const next = { ...state.edit };
+    inputs.forEach((el) => { next[el.dataset.aspectPart] = el.value.trim() ? Number(el.value) : NaN; });
+    try {
+      outputSize(next);
+    } catch (e) {
+      error.textContent = e.message;
+      inputs.forEach((el) => el.setAttribute('aria-invalid', 'true'));
+      return false;
+    }
+    const changed = next.aspect_w !== state.edit.aspect_w || next.aspect_h !== state.edit.aspect_h;
+    if (changed) {
+      pushUndo();
+      Object.assign(state.edit, next);
+    }
+    reset();
+    if (changed) onParamChanged();
+    return true;
+  };
+  group.oninput = () => { group.dataset.dirty = '1'; error.textContent = ''; };
+  group.onkeydown = (e) => {
+    e.stopPropagation();
+    if (e.key === 'Enter') { e.preventDefault(); group.commit(); }
+    if (e.key === 'Escape') { e.preventDefault(); reset(); }
+  };
+  group.onfocusout = () => setTimeout(() => {
+    if (!group.contains(document.activeElement)) group.commit();
+  }, 0);
+  group.reset = reset;
+  reset();
+  wrap.append(group, error);
+  const size = document.createElement('span');
+  size.className = 'aspect-size';
+  wrap.appendChild(size);
+}
+
+function commitAspectDrafts() {
+  return [...document.querySelectorAll('.aspect-custom')].every((group) => group.commit());
+}
+
+function syncAspectControls() {
+  const locked = state.recording || !!state.clipLoading;
+  for (const id of ['paramsGrid', 'recParamsGrid']) {
+    const grid = $(id);
+    grid.inert = !!state.clipLoading;
+    for (const key of ['width', 'aspect']) {
+      const sel = grid.querySelector(`[data-param="${key}"] select`);
+      if (sel) { sel.value = state.edit[key]; sel.disabled = locked; }
+    }
+    const group = grid.querySelector('.aspect-custom');
+    if (group) {
+      group.classList.toggle('is-hidden', state.edit.aspect !== CUSTOM_ASPECT);
+      if (!group.dataset.dirty || state.edit.aspect !== CUSTOM_ASPECT || locked) group.reset();
+      group.querySelectorAll('input').forEach((el) => { el.disabled = locked; });
+    }
+    const size = grid.querySelector('.aspect-size');
+    if (size) {
+      try { size.textContent = '输出 ' + outputSize(state.edit).join(' × ') + (state.recording ? ' · 录制中尺寸固定' : ' px'); }
+      catch (e) { size.textContent = e.message; }
+    }
+  }
+  for (const id of ['btnReset', 'recReset']) $(id).disabled = locked;
+}
+
+function resetParams() {
+  if (state.recording || state.clipLoading) return;
+  pushUndo();
+  state.edit = { ...DEFAULTS };
+  buildParams('paramsGrid');
+  buildParams('recParamsGrid');
+  onParamChanged();
+}
 
 function buildParams(target) {
   const grid = $(target || 'paramsGrid');
@@ -735,6 +871,7 @@ function buildParams(target) {
   for (const p of PARAMS) {
     const row = document.createElement('div');
     row.className = 'row';
+    row.dataset.param = p.key;
     const lab = document.createElement('span');
     lab.className = 'row-label';
     lab.textContent = p.label;
@@ -763,14 +900,29 @@ function buildParams(target) {
         o.textContent = t;
         sel.appendChild(o);
       }
+      if (p.key === 'width' && !p.options.some(([v]) => v === state.edit.width)) {
+        const current = document.createElement('option');
+        current.value = state.edit.width;
+        current.textContent = String(state.edit.width);
+        sel.appendChild(current);
+      }
       sel.value = state.edit[p.key];
       sel.onchange = () => {
-        state.edit[p.key] = Number(sel.value);
+        if (state.recording || state.clipLoading) { syncAspectControls(); return; }
+        const next = { ...state.edit, [p.key]: Number(sel.value) };
+        try { outputSize(next); }
+        catch (e) { sel.value = state.edit[p.key]; toast(e.message, 4000); return; }
+        pushUndo();
+        Object.assign(state.edit, next);
         onParamChanged();
       };
       const wrap = document.createElement('div');
       wrap.style.gridColumn = 'span 2';
       wrap.appendChild(sel);
+      if (p.key === 'aspect') {
+        row.classList.add('row-aspect');
+        buildAspectFields(wrap);
+      }
       row.appendChild(wrap);
     } else {
       const inp = document.createElement('input');
@@ -852,6 +1004,7 @@ function buildParams(target) {
     }
     grid.appendChild(row);
   }
+  syncAspectControls();
 }
 
 // ---------- undo / redo ----------
@@ -890,14 +1043,26 @@ function undo() {
     toast('没有可撤销的操作');
     return;
   }
+  if (!canRestoreEdit(state.undoStack[state.undoStack.length - 1])) return;
   state.redoStack.push(editState());
   applyEditState(state.undoStack.pop());
 }
 
 function redo() {
   if (!state.redoStack.length) return;
+  if (!canRestoreEdit(state.redoStack[state.redoStack.length - 1])) return;
   state.undoStack.push(editState());
   applyEditState(state.redoStack.pop());
+}
+
+function canRestoreEdit(json) {
+  if (state.clipLoading) return false;
+  const edit = JSON.parse(json).edit || {};
+  if (state.recording && ['aspect', 'aspect_w', 'aspect_h', 'width'].some((k) => edit[k] !== state.edit[k])) {
+    toast('录制期间不能改变画面尺寸');
+    return false;
+  }
+  return true;
 }
 
 // Puts a clip's stored edit back into the UI. Values come out of the engine
@@ -912,6 +1077,8 @@ function applyLoadedEdit(st) {
     follow: st.follow,
     look: st.look,
     aspect: st.aspect,
+    aspect_w: st.aspect_w ?? DEFAULTS.aspect_w,
+    aspect_h: st.aspect_h ?? DEFAULTS.aspect_h,
     width: st.width,
     dz: st.dz,
     cs: st.cs,
@@ -926,24 +1093,40 @@ function applyLoadedEdit(st) {
   buildParams('paramsGrid');
   buildParams('recParamsGrid');
   saveParams();
+  invoke('preview_set_params', { edit: editText() }).catch((e) => toast('参数同步失败：' + e, 4000));
 }
 
 // ---------- 3. 写回去（防抖，避免拖动时每帧写盘） ----------
 let saveEditTimer = 0;
+let pendingEdit = null;
+let saveEditWork = Promise.resolve();
 function scheduleSaveEdit() {
-  if (!state.clip) return;
+  if (!state.clip || state.clipLoading) return;
   clearTimeout(saveEditTimer);
+  pendingEdit = { dir: state.clip.dir, text: editText() };
   saveEditTimer = setTimeout(() => {
-    if (!state.clip) return;
-    invoke('save_edit', { dir: state.clip.dir, text: editText() }).catch(() => {});
+    flushSaveEdit().catch((e) => toast('保存编辑失败：' + e, 4000));
   }, 500);
 }
 
+function flushSaveEdit() {
+  clearTimeout(saveEditTimer);
+  const edit = pendingEdit;
+  if (edit) {
+    // Serialize writes to edit.mcl.tmp, and retain a failed save for retry.
+    saveEditWork = saveEditWork.catch(() => {}).then(async () => {
+      await invoke('save_edit', edit);
+      if (pendingEdit === edit) pendingEdit = null;
+    });
+  }
+  return saveEditWork;
+}
+
 function scheduleRebake() {
+  invalidateProxy();
   clearTimeout(rebakeTimer);
   rebakeTimer = setTimeout(async () => {
-    await rebake();
-    invalidateProxy();
+    if (!await rebake()) return;
     $('btnProxy').classList.add('is-on');
     drawLeft();
     scheduleStill();
@@ -952,20 +1135,19 @@ function scheduleRebake() {
 
 let rebakeTimer = 0;
 function onParamChanged() {
+  syncAspectControls();
   saveParams();
   scheduleSaveEdit();
   updateFitHint();
+  invalidateProxy();
   clearTimeout(rebakeTimer);
   rebakeTimer = setTimeout(async () => {
-    await rebake();
-    invalidateProxy();
+    if (!await rebake()) return;
     $('btnProxy').classList.add('is-on');
     drawLeft();
     scheduleStill();
   }, 45);
-  if (state.recPreviewOn) {
-    invoke('preview_set_params', { edit: editText() }).catch(() => {});
-  }
+  invoke('preview_set_params', { edit: editText() }).catch((e) => toast('参数同步失败：' + e, 4000));
 }
 
 $('clipSel').onchange = (e) => selectClip(e.target.value);
@@ -1045,16 +1227,10 @@ $('btnSpeedClear').onclick = () => {
   drawLeft();
 };
 
-$('btnReset').onclick = async () => {
-  state.edit = { ...DEFAULTS };
-  buildParams();
-  await rebake();
-  drawLeft();
-  scheduleStill();
-};
+$('btnReset').onclick = resetParams;
 
 $('btnExport').onclick = () => {
-  if (!state.clip) return;
+  if (!state.clip || !commitAspectDrafts()) return;
   $('exportModal').classList.remove('is-hidden');
   $('exHint').textContent = `输出到 ${state.clip.dir}\\export.*`;
 };
@@ -1077,6 +1253,8 @@ $('exStop').onclick = () => {
 
 $('exGo').onclick = async () => {
   if (!state.clip) return;
+  try { outputSize(state.edit, Number($('exWidth').value) || state.edit.width); }
+  catch (e) { toast(e.message, 4000); return; }
   const btn = $('exGo');
   const stopBtn = $('exStop');
   const openedAt = Date.now();
@@ -1147,15 +1325,52 @@ function fillClipSelect() {
 
 async function selectClip(dir) {
   const c = state.clips.find((x) => x.dir === dir);
-  if (!c) return;
+  if (!c || state.clipLoading || state.recording || !commitAspectDrafts()) {
+    $('clipSel').value = state.clip ? state.clip.dir : '';
+    return false;
+  }
+  state.clipLoading = true;
+  $('clipSel').disabled = true;
+  syncAspectControls();
+  let track, st;
+  try {
+    await flushSaveEdit();
+    [track, st] = await Promise.all([
+      invoke('track_points', { dir: c.dir }),
+      invoke('load_edit', { dir: c.dir }),
+    ]);
+    outputSize({ ...DEFAULTS, ...st });
+  } catch (e) {
+    toast('读取素材参数失败：' + e, 5000);
+    $('clipSel').value = state.clip ? state.clip.dir : '';
+    return false;
+  } finally {
+    state.clipLoading = false;
+    $('clipSel').disabled = state.recording;
+    syncAspectControls();
+  }
+  clearTimeout(rebakeTimer);
+  if (state.playing) stopPlayback();
+  ++mediaRequest;
+  const master = $('viewVideo');
+  master.onloadeddata = master.onloadedmetadata = master.onseeked = master.onerror = null;
+  master.removeAttribute('src');
+  master.load();
+  master.classList.remove('is-on');
+  state.useVideo = false;
+  state.bake = null;
+  state.proxySegs = [];
+  state.proxySeg = null;
+  for (const el of [$('cropVideo'), $('cropVideoB')]) el.pause();
   state.clip = c;
+  $('clipSel').value = c.dir;
   state.frame = 0;
   state.viewImg = null;
   state.cropImg = null;
   clearStillCache();
   $('monInfo').textContent = `${c.mon_w}×${c.mon_h} · ${c.fps}fps`;
   $('tcTotal').textContent = tc(c.duration);
-  state.track = await invoke('track_points', { dir: c.dir });
+  state.track = track;
   // press moments, for snapping cuts onto them
   {
     const clicks = [];
@@ -1170,6 +1385,8 @@ async function selectClip(dir) {
   state.tlPan = null;
   state.proxyReady = false;
   state.proxyStale = false;
+  try { state.proxyManifest = JSON.parse(localStorage.getItem('mc.proxy.v2.' + c.dir) || 'null'); }
+  catch { state.proxyManifest = null; }
   // The take carries its own edit (`edit.mcl`), which is also what mc-render
   // reads; meta.json is the fallback for a clip that was never edited.
   state.trims = [];
@@ -1178,20 +1395,19 @@ async function selectClip(dir) {
   state.speedEdit = -1;
   syncSpeedControls();
   state.kfs = [];
-  try {
-    const st = await invoke('load_edit', { dir: c.dir });
-    if (st) applyLoadedEdit(st);
-  } catch {}
+  applyLoadedEdit(st);
   state.undoStack.length = 0;
   state.redoStack.length = 0;
   $('cropVideo').classList.remove('is-on');
   $('cropVideoB').classList.remove('is-on');
   await rebake();
-  await setupMedia();
+  if (state.clip !== c) return false;
+  setupMedia().catch(e => toast('载入预览失败：' + e, 4000));
   drawTimeline();
   drawLeft();
   drawRight();
   scheduleStill();
+  return true;
 }
 
 async function loadClips() {
@@ -1206,22 +1422,23 @@ async function loadClips() {
   const empty = $('editEmpty');
   if (empty) empty.classList.add('is-hidden');
   fillClipSelect();
-  state.clip = state.clips[0];
-  $('monInfo').textContent = `${state.clip.mon_w}×${state.clip.mon_h} · ${state.clip.fps}fps`;
-  $('tcTotal').textContent = tc(state.clip.duration);
+  $('clipSel').style.display = '';
   $('viewEmpty').style.display = 'none';
   $('cropEmpty').style.display = 'none';
-  state.track = await invoke('track_points', { dir: state.clip.dir });
-  await rebake();
-  return true;
+  return selectClip(state.clips[0].dir);
 }
 
 async function rebake() {
-  if (!state.clip) return;
+  if (!state.clip) return false;
+  const dir = state.clip.dir, edit = editText();
   try {
-    state.bake = await invoke('api_bake', { dir: state.clip.dir, edit: editText() });
+    const bake = await invoke('api_bake', { dir, edit });
+    if (state.clip?.dir !== dir || editText() !== edit) return false;
+    state.bake = bake;
+    return true;
   } catch (e) {
-    toast('参数烘焙失败: ' + e);
+    if (state.clip?.dir === dir && editText() === edit) toast('参数烘焙失败: ' + e);
+    return false;
   }
 }
 
@@ -1240,12 +1457,13 @@ async function fetchStill(kind, maxW, frame = state.frame) {
 // the source second to both is what made a sped-up proxy show the wrong frame.
 function seekVideos(t) {
   const v = $('viewVideo');
-  if (v.classList.contains('is-on') && Math.abs(v.currentTime - t) > 0.02) {
+  // seeked picks up the newest playhead when the current seek completes.
+  if (!v.seeking && v.readyState >= 1 && Math.abs(v.currentTime - t) > 0.5 / outputFps()) {
     try { v.currentTime = t; } catch {}
   }
   // The proxy is a set of segments, so a seek may need a different file rather
   // than just a new position. syncProxyTo picks it and swaps if required.
-  if (playingWithProxy()) queueProxySync(srcToOut(t));
+  if (!state.previewHeight && state.proxySegs.length) queueProxySync(srcToOut(t));
 }
 
 // Seeking fires far faster than a segment can be loaded, so requests are
@@ -1312,14 +1530,14 @@ function rememberStill(frame, entry) {
 
 function scheduleStill() {
   const fps = state.bake ? state.bake.fps : 30;
-  const cropFromVideo = state.proxyReady && !state.proxyStale;
 
   // The master video has to follow the playhead even without a proxy, otherwise
   // clicking the timeline only moves the trace and the right pane. Never seek
   // while playing: the video IS the clock then, and seeking from state.frame
   // would drag it back every time this runs.
   if (state.useVideo && !state.playing) seekVideos(state.frame / fps);
-  if (state.useVideo && cropFromVideo) {
+  if (state.useVideo && state.bake) {
+    state.stillPending = false;
     drawLeft();
     drawRight();
     return;
@@ -1400,7 +1618,7 @@ async function prefetchAround(frame) {
       if (token !== prefetchToken || state.playing || state.stillPending || !state.clip) return;
       // Recording is a global hotkey away; decoding 12 extra stills behind it
       // competes with capture for CPU and disk.
-      if (state.recording || document.hidden) return;
+      if (state.recording || state.useVideo || document.hidden) return;
       if (state.stillCache.has(f)) continue;
       try {
         await bakeStill(f);
@@ -1545,7 +1763,8 @@ function drawLeft() {
     ctx.strokeStyle = 'rgba(120,150,200,.24)';
     ctx.lineWidth = 1;
     ctx.beginPath();
-    for (let i = 0; i < state.track.length; i++) {
+    const stride = Math.max(1, Math.ceil(state.track.length / Math.max(512, w * 2)));
+    for (let i = 0; i < state.track.length; i += stride) {
       const t = state.track[i];
       const x = box.x + (t[1] - mon[0]) * m.sx;
       const y = box.y + (t[2] - mon[1]) * m.sy;
@@ -1557,7 +1776,8 @@ function drawLeft() {
     ctx.lineWidth = 1.6;
     ctx.beginPath();
     let started = false;
-    for (const t of state.track) {
+    for (let i = 0; i < state.track.length; i += stride) {
+      const t = state.track[i];
       if (t[0] > head * dur) break;
       const x = box.x + (t[1] - mon[0]) * m.sx;
       const y = box.y + (t[2] - mon[1]) * m.sy;
@@ -1737,7 +1957,7 @@ function drawRight() {
   const { ctx, w, h } = sizeCanvas(cv);
   ctx.clearRect(0, 0, w, h);
   // the proxy video already shows the cropped result
-  if (state.proxyReady && !state.proxyStale) return;
+  if (playingWithProxy()) return;
   if (drawCropFromVideo()) return;
   if (!state.cropImg) return;
   const iw = state.cropImg.naturalWidth, ih = state.cropImg.naturalHeight;
@@ -1751,28 +1971,82 @@ function drawRight() {
 }
 
 /* ---------------- media (video preview) ---------------- */
+let mediaRequest = 0;
+const qualitySelect = $('previewQuality');
+try {
+  const saved = localStorage.getItem('mc.previewHeight');
+  if (['0', '480', '720'].includes(saved)) state.previewHeight = Number(saved);
+} catch {}
+qualitySelect.value = String(state.previewHeight);
+qualitySelect.onchange = () => {
+  state.previewHeight = Number(qualitySelect.value);
+  try { localStorage.setItem('mc.previewHeight', qualitySelect.value); } catch {}
+  setupMedia();
+};
+
 async function setupMedia() {
   if (!state.clip) return;
-  const dir = state.clip.dir;
-
-  try {
-    const mp = await invoke('media_path', { dir, which: 'master' });
-    const v = $('viewVideo');
-    // Needed so the follow view can be drawn from this video without tainting
-    // the canvas (a tainted canvas breaks getImageData/toDataURL).
+  const id = ++mediaRequest, dir = state.clip.dir, height = state.previewHeight;
+  const current = () => id === mediaRequest && state.clip?.dir === dir;
+  const v = $('viewVideo'), status = $('qualityStatus');
+  $('btnProxy').classList.toggle('is-hidden', !!height);
+  status.textContent = height ? '准备中…' : '';
+  state.proxySegs = [];
+  state.proxySeg = null;
+  state.proxyReady = false;
+  for (const el of [$('cropVideo'), $('cropVideoB')]) { el.pause(); el.classList.remove('is-on'); }
+  const attach = (path, fallback = false) => {
+    if (!current()) return;
+    const url = mediaUrl(path);
     v.crossOrigin = 'anonymous';
-    v.src = mediaUrl(mp);
-    v.onloadedmetadata = () => {
+    const ready = () => {
+      if (state.clip?.dir !== dir || v.getAttribute('src') !== url) return;
       v.classList.add('is-on');
       state.useVideo = true;
-      seekVideos(state.frame / (state.bake ? state.bake.fps : 30));
-      drawLeft();
+      if (state.playing) startPlayback();
+      else seekVideos(state.frame / outputFps());
+      drawLeft(); drawRight();
     };
-  } catch {
-    state.useVideo = false;
-    $('viewVideo').classList.remove('is-on');
+    v.onloadedmetadata = ready;
+    v.onseeked = v.onloadeddata = () => {
+      if (state.clip?.dir !== dir || state.playing) return;
+      seekVideos(state.frame / outputFps());
+      drawLeft(); drawRight();
+    };
+    v.onerror = async () => {
+      if (!current()) return;
+      state.useVideo = false;
+      v.classList.remove('is-on');
+      if (height && !fallback) {
+        status.textContent = '使用原片';
+        try { attach(await invoke('media_path', { dir, which: 'master' }), true); return; } catch {}
+      }
+      if (state.playing) startPlayback(); else scheduleStill();
+    };
+    if (v.getAttribute('src') !== url) {
+      v.src = url;
+    } else if (v.readyState >= 1) ready();
+  };
+  // Keep the master playable while a full-length, edit-independent copy is built.
+  let prepared = false;
+  if (height && !v.getAttribute('src')) {
+    invoke('media_path', { dir, which: 'master' }).then(path => {
+      if (!prepared) attach(path, true);
+    }).catch(() => {});
   }
-
+  try {
+    const path = await invoke('source_preview', { dir, height });
+    if (!current()) return;
+    prepared = true;
+    status.textContent = '';
+    attach(path);
+  } catch (e) {
+    if (!current()) return;
+    status.textContent = '使用原片';
+    toast('预览准备失败：' + e, 4000);
+    try { attach(await invoke('media_path', { dir, which: 'master' }), true); } catch {}
+  }
+  if (height || !current()) return;
   await refreshProxySegments();
   if (state.proxySegs.length) {
     await syncProxyTo(srcToOut(state.frame / outputFps()));
@@ -1799,14 +2073,19 @@ function outputFps() {
 // Re-reads the baked segments. Cheap: it only stats files, and the durations
 // come back from the backend in one call.
 async function refreshProxySegments() {
-  if (!state.clip) return;
+  if (!state.clip || state.previewHeight) return;
+  const dir = state.clip.dir, edit = editText(), fps = outputFps();
   try {
     const segs = await invoke('proxy_segment_list', {
-      dir: state.clip.dir,
-      fps: outputFps(),
+      dir,
+      fps,
     });
-    state.proxySegs = Array.isArray(segs) ? segs : [];
+    if (state.previewHeight || state.clip?.dir !== dir || editText() !== edit) return;
+    const m = state.proxyManifest;
+    state.proxySegs = m?.edit === edit && m.fps === fps && Array.isArray(m.paths) && Array.isArray(segs)
+      ? segs.filter((s) => m.paths.includes(s.path)) : [];
   } catch {
+    if (state.clip?.dir !== dir || editText() !== edit) return;
     state.proxySegs = [];
   }
   state.proxyReady = state.proxySegs.length > 0;
@@ -1821,9 +2100,14 @@ async function refreshProxySegments() {
 // they must stop being played and must not be counted as covering anything.
 function invalidateProxy() {
   state.proxyStale = true;
+  state.proxyManifest = null;
+  if (state.clip) {
+    try { localStorage.removeItem('mc.proxy.v2.' + state.clip.dir); } catch {}
+  }
   state.proxySegs = [];
   state.proxySeg = null;
   state.proxyReady = false;
+  for (const id of ['cropVideo', 'cropVideoB']) $(id)?.pause?.();
   showProxyElement('a', false);
   showProxyElement('b', false);
 }
@@ -1862,6 +2146,7 @@ function showProxyElement(which, show) {
  * the change is a visibility flip rather than a load.
  */
 async function syncProxyTo(outSec) {
+  if (state.previewHeight) return false;
   const seg = segmentAt(outSec);
   if (!seg) {
     // Nothing baked here: drop back to the still, and start baking around the
@@ -1870,7 +2155,9 @@ async function syncProxyTo(outSec) {
     state.proxyReady = false;
     showProxyElement(state.proxyActive, false);
     showProxyElement(state.proxyActive === 'a' ? 'b' : 'a', false);
-    maybeBakeAround(outSec);
+    state.loadingSegment = null;
+    activeProxyEl().pause();
+    if (state.playing && state.proxySegs.length) maybeBakeAround(outSec);
     return false;
   }
   state.proxyReady = true;
@@ -1878,12 +2165,15 @@ async function syncProxyTo(outSec) {
     // Same segment: just follow the clock.
     const el = activeProxyEl();
     const local = outSec - seg.start;
-    if (el.readyState >= 1 && Math.abs(el.currentTime - local) > 0.25 && !state.playing) {
+    if (el.readyState >= 1 && !el.seeking && Math.abs(el.currentTime - local) > (state.playing ? 0.2 : 0.5 / outputFps())) {
       try { el.currentTime = local; } catch {}
     }
     return true;
   }
   // Different segment: load it into the idle element, then flip.
+  if (state.loadingSegment === seg) return false;
+  state.loadingSegment = seg;
+  const dir = state.clip?.dir, edit = editText();
   const target = state.proxyActive === 'a' ? 'b' : 'a';
   const el = loadSegmentInto(target, seg, outSec);
   await new Promise((res) => {
@@ -1893,6 +2183,11 @@ async function syncProxyTo(outSec) {
     el.addEventListener('error', done, { once: true });
     setTimeout(done, 1500);
   });
+  if (state.loadingSegment !== seg) return false;
+  state.loadingSegment = null;
+  if (state.previewHeight || state.clip?.dir !== dir || editText() !== edit || !state.proxySegs.includes(seg)
+      || el.readyState < 1 || el.error) return false;
+  activeProxyEl().pause();
   showProxyElement(target, true);
   showProxyElement(state.proxyActive, false);
   state.proxyActive = target;
@@ -1943,6 +2238,8 @@ async function bakeSegment(fromSec, toSec) {
     return;
   }
   if (toSec - fromSec < 0.5) return;
+  const dir = state.clip.dir, edit = editText(), fps = outputFps();
+  const manifest = state.proxyManifest;
   state.proxyBusy = true;
   state.proxyBaking = { from: fromSec, to: toSec };
   const btn = $('btnProxy');
@@ -1967,13 +2264,21 @@ async function bakeSegment(fromSec, toSec) {
   }, 250);
 
   try {
-    await invoke('render_proxy_segment', {
-      dir: state.clip.dir,
-      edit: editText(),
+    const result = await invoke('render_proxy_segment', {
+      dir,
+      edit,
       height: 480,
       fromSec,
       toSec,
     });
+    // Persist which files belong to this edit; old segments can still exist
+    // on disk after a parameter change or a restart.
+    const paths = manifest?.edit === edit && manifest.fps === fps && Array.isArray(manifest.paths)
+      ? manifest.paths : [];
+    const next = { edit, fps, paths: [...new Set([...paths, String(result).split('|')[0]])] };
+    try { localStorage.setItem('mc.proxy.v2.' + dir, JSON.stringify(next)); } catch {}
+    if (state.previewHeight || state.clip?.dir !== dir || editText() !== edit) return;
+    state.proxyManifest = next;
     // The segments just written match the edit as it stands, so the stale flag
     // from an earlier parameter change no longer applies to them.
     state.proxyStale = false;
@@ -1983,7 +2288,7 @@ async function bakeSegment(fromSec, toSec) {
     // segment - it moved during the bake, or the edit shifted - falling back to
     // the nearest one beats showing nothing after a multi-second wait.
     const out = srcToOut(state.frame / outputFps());
-    if (!segmentAt(out) && state.proxySegs.length) {
+    if (!state.playing && !segmentAt(out) && state.proxySegs.length) {
       let best = state.proxySegs[0];
       for (const s of state.proxySegs) {
         if (Math.abs(s.start - out) < Math.abs(best.start - out)) best = s;
@@ -2270,7 +2575,7 @@ function srcToOut(srcT) {
 
 // The baked proxy already carries trims and speeds; the raw master does not.
 function playingWithProxy() {
-  return state.proxyReady && !state.proxyStale && state.proxySegs.length > 0;
+  return !state.previewHeight && state.proxyReady && !state.proxyStale && !!state.proxySeg;
 }
 
 
@@ -2658,15 +2963,16 @@ function seekTo(x) {
 
 /// Move the playhead to a time and refresh everything that shows it.
 function seekToTime(t, opts) {
+  if (state.playing) stopPlayback();
   const fps = state.bake ? state.bake.fps : 30;
   const last = (state.bake ? state.bake.frames : 1) - 1;
   state.frame = Math.max(0, Math.min(last, Math.round(t * fps)));
-  if (state.useVideo && !(opts && opts.keepVideos)) {
+  if (state.useVideo && opts?.noStill && !opts.keepVideos) {
     seekVideos(state.frame / fps);
   }
   drawTimeline();
-  drawLeft();
-  if (!(opts && opts.noStill)) scheduleStill();
+  if (opts?.noStill) { drawLeft(); drawRight(); }
+  else scheduleStill();
 }
 
 /// Round a time to the nearest frame, or to a click when one is close enough.
@@ -2697,6 +3003,7 @@ function snapTime(t) {
 const tlCanvas = $('tlCanvas');
 let tlDrag = null;
 let tlDragAnchor = 0;
+let scrubRaf = 0, scrubX = 0;
 
 let panAnchorX = 0;
 let panStart = 0;
@@ -2859,7 +3166,11 @@ window.addEventListener('mousemove', (ev) => {
   if (!tlDrag) return;
   const r = tlCanvas.getBoundingClientRect();
   const x = ev.clientX - r.left;
-  if (tlDrag.kind === 'seek') { seekTo(x); return; }
+  if (tlDrag.kind === 'seek') {
+    scrubX = x;
+    if (!scrubRaf) scrubRaf = requestAnimationFrame(() => { scrubRaf = 0; seekTo(scrubX); });
+    return;
+  }
   if (tlDrag.kind === 'pan') {
     const g = tlGeom();
     const perPx = g.span / Math.max(1, g.x1 - g.x0);
@@ -2934,6 +3245,7 @@ window.addEventListener('mousemove', (ev) => {
 });
 
 window.addEventListener('mouseup', () => {
+  if (scrubRaf) { cancelAnimationFrame(scrubRaf); scrubRaf = 0; seekTo(scrubX); }
   if (tlDrag && tlDrag.kind === 'new') {
     // a click without a drag should not leave a zero-length range behind
     const fps = state.bake ? state.bake.fps : 30;
@@ -3059,129 +3371,77 @@ function maxPlaybackRate(el) {
   return rateCeiling;
 }
 
+let playRaf = 0;
+let lastTickTime = 0;
+
+function setMasterRate(v, speed) {
+  const rate = Math.min(maxPlaybackRate(v), Math.max(0.25, speed));
+  if (v.playbackRate !== rate) v.playbackRate = rate;
+  return rate;
+}
+
 function playVideos(on) {
   const v = $('viewVideo');
-  const c = activeProxyEl();
-  const fps = state.bake ? state.bake.fps : 30;
-  if (on) {
-    // Where in the output timeline the playhead currently is.
-    playOutAtStart = srcToOut(state.frame / fps);
-    playOutT = playOutAtStart;
-    playOutStart = performance.now();
-    masterSeekTick = 0;
-    const piece = pieceAt(playOutT);
-    const at = piece ? piece.a + Math.max(0, playOutT - piece.o) * piece.speed : playOutT;
-    if (playingWithProxy()) {
-      // The proxy has trims and speeds baked in: it is a timeline in its own
-      // right, so it plays straight through from output second 0. The master
-      // only feeds the left viewport: leaving it paused and stepping it every
-      // few frames keeps its decoder idle instead of competing with the proxy.
-      try { c.currentTime = playOutT; c.play().catch(() => {}); } catch {}
-      try {
-        v.currentTime = at;
-        v.playbackRate = 1;
-        v.pause();
-      } catch {}
-    } else {
-      // No proxy: the master is the moving picture, so it plays at the region's
-      // rate. tickVideo re-syncs it whenever the rate changes.
-      const cap = maxPlaybackRate(v);
-      try {
-        v.currentTime = at;
-        v.playbackRate = Math.min(cap, Math.max(0.25, piece ? piece.speed : 1));
-        v.play().catch(() => {});
-      } catch {}
-    }
-  } else {
-    for (const el of [v, c]) {
-      try { el.pause(); } catch {}
-    }
-    try { v.playbackRate = 1; } catch {}
+  if (!on) {
+    for (const el of [v, $('cropVideo'), $('cropVideoB')]) el.pause();
+    return;
+  }
+  playOutAtStart = playOutT = srcToOut(state.frame / outputFps());
+  lastTickTime = playOutStart = performance.now();
+  if (!state.useVideo) return;
+  const src = outToSrc(playOutT);
+  if (Math.abs(v.currentTime - src) > 0.5 / outputFps()) v.currentTime = src;
+  setMasterRate(v, pieceAt(playOutT)?.speed || 1);
+  v.play().catch(e => {
+    if (e.name !== 'AbortError' && state.playing) { stopPlayback(); toast('播放失败：' + e.message); }
+  });
+  if (playingWithProxy()) {
+    const el = activeProxyEl();
+    el.currentTime = Math.max(0, playOutT - state.proxySeg.start);
+    el.play().catch(() => {});
   }
 }
 
-let masterSeekTick = 0;
-
 function tickVideo() {
   if (!state.playing) return;
-  const fps = state.bake ? state.bake.fps : 30;
-  const last = (state.bake ? state.bake.frames : 1) - 1;
-  const v = $('viewVideo');
-  const c = activeProxyEl();
-
-  // Advance the output clock. With a proxy the element is authoritative (it is
-  // the baked timeline); otherwise wall time drives it and the master follows.
-  const seg = state.proxySeg;
-  if (playingWithProxy() && seg && c.readyState >= 2) {
-    // The segment is a window of the output timeline, so its own clock has to
-    // be shifted by where it starts.
-    playOutT = seg.start + c.currentTime;
-    const ends = seg.start + (seg.duration || 0);
-    if (seg.duration > 0 && playOutT >= ends - 0.15) {
-      // About to run off the end of this segment: move to the next one, baking
-      // it first if it has not been made yet.
-      const next = segmentAt(ends + 0.02);
-      if (next) {
-        syncProxyTo(ends + 0.02).catch(() => {});
-      } else {
-        maybeBakeAround(ends + PROXY_WINDOW_SEC * 0.5);
-      }
+  const v = $('viewVideo'), now = performance.now();
+  const elapsed = (now - lastTickTime) / 1000;
+  lastTickTime = now;
+  if (v.readyState >= 2 && !v.seeking) {
+    const piece = pieceAt(playOutT);
+    const speed = piece?.speed || 1;
+    const rate = setMasterRate(v, speed);
+    // Both panes follow decoded source time, including buffering. Only rates
+    // outside the media element's range need a clock with occasional seeks.
+    if (rate === speed) {
+      playOutT = srcToOut(v.currentTime);
+    } else {
+      playOutT += elapsed;
     }
-  } else {
-    playOutT = playOutAtStart + (performance.now() - playOutStart) / 1000;
-  }
-
-  const piece = pieceAt(playOutT);
-  const srcT = piece ? piece.a + Math.max(0, playOutT - piece.o) * piece.speed : playOutT;
-  state.frame = Math.max(0, Math.min(last, Math.round(srcT * fps)));
-
-  if (!playingWithProxy() && state.useVideo && v.readyState >= 2) {
-    // No proxy: the master IS the picture, so it has to play. Two things make
-    // that hard at speed:
-    //   - playbackRate tops out at 4, while stacked regions can ask for 8, so
-    //     the clock and the element drift apart and every frame wants a seek;
-    //   - each seek decodes the full-size take.
-    // Cap the element's rate, and only correct the drift every few frames - a
-    // seek per frame starved the decoder and the picture stopped updating
-    // altogether.
-    const want = piece ? piece.speed : 1;
-    const cap = maxPlaybackRate(v);
-    const rate = Math.min(cap, Math.max(0.25, want));
-    if (Math.abs(v.playbackRate - rate) > 1e-3) {
-      try { v.playbackRate = rate; } catch {}
+    const source = outToSrc(playOutT);
+    const next = pieceAt(playOutT);
+    if ((next !== piece && Math.abs(v.currentTime - source) > 0.5 / outputFps()) ||
+        (rate !== speed && Math.abs(v.currentTime - source) > 0.1)) {
+      v.currentTime = source;
     }
-    // Above the engine's ceiling the element cannot keep up on its own, so a
-    // periodic nudge is the only correction left.
-    const drift = Math.abs(v.currentTime - srcT);
-    if (++masterSeekTick % 6 === 0 && drift > (want > cap ? 1.0 : 0.35)) {
-      try { v.currentTime = srcT; } catch {}
+    if (next !== piece) setMasterRate(v, next?.speed || 1);
+    const frame = Math.max(0, Math.min(state.bake.frames - 1, Math.round(source * outputFps())));
+    if (!state.previewHeight && state.proxySegs.length) queueProxySync(playOutT);
+    if (frame !== state.frame) {
+      state.frame = frame;
+      drawTimeline(); drawLeft(); drawRight();
+    }
+    if (playOutT >= speedDuration() - 0.001) {
+      onPlaybackEnd();
+      if (!state.playing) return;
     }
   }
-  // With a proxy the master is not needed for playback at all: the proxy
-  // carries the edit and is what the user watches. Seeking a 4K take mid-play
-  // costs a full-resolution decode, measured at roughly double the frame budget
-  // even at one seek every 15 frames, so it stays parked where it was and is
-  // re-seeked once playback stops.
-
-  drawTimeline();
-  drawLeft();
-  if (!playingWithProxy()) drawRight();
-
-  const end = speedDuration();
-  if (end > 0 && playOutT >= end - 1e-3) {
-    if (!state.loop) {
-      stopPlayback();
-      return;
-    }
-    // Looping resets the clock but must NOT end this chain: the next tick is
-    // what keeps the picture moving after the jump back to the start.
-    replayFromStart();
-  }
-  requestAnimationFrame(tickVideo);
+  playRaf = requestAnimationFrame(tickVideo);
 }
 
 function stopPlayback() {
   state.playing = false;
+  cancelAnimationFrame(playRaf);
   $('icoPlay').style.display = '';
   $('icoPause').style.display = 'none';
   clearInterval(playTimer);
@@ -3193,6 +3453,8 @@ function stopPlayback() {
 }
 
 function startPlayback() {
+  if (!state.clip || !state.bake) return;
+  cancelAnimationFrame(playRaf);
   state.playing = true;
   $('icoPlay').style.display = 'none';
   $('icoPause').style.display = '';
@@ -3227,7 +3489,7 @@ function startPlayback() {
   }, 90);
 }
 
-// Both videos fire 'ended'; ignore the echo from the second one.
+// The element's ended event can arrive just after the timeline wrapped.
 let lastRestart = 0;
 
 // Rewind to the first frame without leaving the playing state.
@@ -3238,15 +3500,9 @@ function replayFromStart() {
   playOutAtStart = 0;
   playOutT = 0;
   playOutStart = performance.now();
-  for (const el of [$('viewVideo'), activeProxyEl()]) {
-    if (!el.classList.contains('is-on')) continue;
-    // The proxy segment may not start at output zero, so "the beginning" for it
-    // is its own first frame.
-    const isProxy = el === activeProxyEl();
-    try {
-      el.currentTime = isProxy ? 0 : src0;
-      if (state.playing) el.play().catch(() => {});
-    } catch {}
+  if (state.useVideo) {
+    playVideos(true);
+    if (state.proxySegs.length) queueProxySync(0);
   }
   drawTimeline();
   drawLeft();
@@ -3265,8 +3521,6 @@ function onPlaybackEnd() {
 }
 
 $('viewVideo').addEventListener('ended', onPlaybackEnd);
-$('cropVideo').addEventListener('ended', onPlaybackEnd);
-$('cropVideoB').addEventListener('ended', onPlaybackEnd);
 
 function togglePlay() {
   if (state.playing) {
@@ -3738,14 +3992,11 @@ function leaveRecordTab() {
   const active = document.querySelector('.tab.is-active');
   requestAnimationFrame(() => moveGlider(active));
 
+  await invoke('preview_set_params', { edit: editText() })
+    .catch((e) => toast('参数同步失败：' + e, 4000));
+
   const ok = await loadClips();
   if (!ok) return;
-
-  state.frame = 0;
-  await setupMedia();
-  drawTimeline();
-  drawLeft();
-  scheduleStill();
 
   // preload neighbours so scrubbing feels instant
   setTimeout(() => scheduleStill(), 250);

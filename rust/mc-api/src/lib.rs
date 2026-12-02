@@ -405,7 +405,8 @@ pub fn open_clip(dir: String) -> Result<ClipDto, String> {
 fn build_settings(dir: &str, edit_text: &str) -> Result<(Settings, mc_engine::EditList), String> {
     let mut s = settings_from_meta(std::path::Path::new(dir))?;
     let edit = parse_edit(edit_text);
-    edit.cam.apply(&mut s);
+    edit.cam.apply(&mut s)?;
+    s.output_size()?;
     Ok((s, edit))
 }
 
@@ -640,6 +641,8 @@ pub struct EditStateDto {
     pub follow: f32,
     pub look: f32,
     pub aspect: i32,
+    pub aspect_w: f64,
+    pub aspect_h: f64,
     pub width: i32,
     pub dz: f32,
     pub cs: f32,
@@ -651,7 +654,7 @@ pub struct EditStateDto {
 
 pub fn load_edit(dir: String) -> Result<EditStateDto, String> {
     let p = std::path::PathBuf::from(&dir);
-    let mut s = mc_engine::clip::settings_from_meta(&p).unwrap_or_default();
+    let mut s = mc_engine::clip::settings_from_meta(&p)?;
     let mcl = p.join("edit.mcl");
     let (source, edit) = if mcl.is_file() {
         let text = std::fs::read_to_string(&mcl).map_err(|e| format!("读取 edit.mcl 失败: {e}"))?;
@@ -663,11 +666,12 @@ pub fn load_edit(dir: String) -> Result<EditStateDto, String> {
     let mut speeds = Vec::new();
     let mut kfs = Vec::new();
     if let Some(e) = &edit {
-        e.cam.apply(&mut s);
+        e.cam.apply(&mut s)?;
         trims = e.trims.iter().map(|t| [t.0, t.1]).collect();
         speeds = e.speeds.iter().map(|v| [v.a, v.b, v.speed]).collect();
         kfs = e.kf.iter().map(|k| [k.t, k.x as f64, k.y as f64]).collect();
     }
+    s.output_size()?;
     Ok(EditStateDto {
         source,
         zoom: s.zoom,
@@ -678,6 +682,8 @@ pub fn load_edit(dir: String) -> Result<EditStateDto, String> {
         follow: s.follow_hz,
         look: s.lookahead_ms,
         aspect: s.aspect_idx as i32,
+        aspect_w: s.custom_aspect[0],
+        aspect_h: s.custom_aspect[1],
         width: s.out_width,
         dz: (s.dead_zone * 100.0 * 10.0).round() / 10.0,
         cs: s.cursor_smooth_ms,
@@ -691,6 +697,7 @@ pub fn load_edit(dir: String) -> Result<EditStateDto, String> {
 /// Writes `edit.mcl` next to the take, atomically so a crash cannot leave half
 /// a file that `mc-render` would then parse.
 pub fn save_edit(dir: String, text: String) -> Result<(), String> {
+    build_settings(&dir, &text)?;
     let p = std::path::PathBuf::from(&dir).join("edit.mcl");
     let tmp = p.with_extension("mcl.tmp");
     std::fs::write(&tmp, text).map_err(|e| format!("写入 edit.mcl 失败: {e}"))?;
@@ -713,11 +720,8 @@ pub fn export(
 
     let fmt = mc_engine::ffmpeg::VideoFormat::parse(&format.unwrap_or_default());
     let crf = quality.unwrap_or(18).clamp(8, 40);
-    if let Some(w) = width {
-        if w >= 64 {
-            s.out_width = w as i32;
-        }
-    }
+    let output_width = width.filter(|w| *w >= 64);
+    s.output_size_for_width(output_width.unwrap_or(s.out_width))?;
     if let Some(f) = fps {
         if f >= 5 {
             s.fps = f;
@@ -736,7 +740,7 @@ pub fn export(
         *k = "export".into();
     }
     EXPORT_ACTIVE.store(true, Ordering::Relaxed);
-    let rendered = mc_engine::render_clip(
+    let rendered = mc_engine::render::render_clip_range(
         &clip,
         &ff,
         &out_path,
@@ -744,6 +748,8 @@ pub fn export(
         &e,
         fmt,
         crf,
+        mc_engine::render::FrameRange::ALL,
+        output_width,
         |done, total| {
             EXPORT_DONE.store(done, Ordering::Relaxed);
             EXPORT_TOTAL.store(total, Ordering::Relaxed);
@@ -868,6 +874,9 @@ pub fn record_start(
     fps: Option<i32>,
     synthetic: Option<bool>,
 ) -> Result<String, String> {
+    let mut s = Settings::default();
+    parse_edit(&edit).cam.apply(&mut s)?;
+    s.output_size()?;
     // None means no explicit choice (the hotkey path): use the saved
     // preference, but only when this machine can encode in hardware.
     let hw = Some(hw.unwrap_or_else(|| settings().hw_encode && nvenc_available()));
@@ -890,18 +899,15 @@ pub fn record_start(
     }
     let ff = find_ffmpeg().ok_or("找不到 ffmpeg.exe")?;
 
-    // the preview engine owns the duplication - release it first
-    *last_start().lock().unwrap() = (edit.clone(), monitor, hw);
-    preview_stop();
-    mc_engine::hud::start();
-
     let mon = monitor_rect(monitor);
     if mon.w <= 0 || mon.h <= 0 {
         return Err("无法获取主显示器尺寸".into());
     }
 
-    let mut s = Settings::default();
-    parse_edit(&edit).cam.apply(&mut s);
+    // Release the preview only after all framing parameters were accepted.
+    *last_start().lock().unwrap() = (edit.clone(), monitor, hw);
+    preview_stop();
+    mc_engine::hud::start();
     // The capture rate is chosen on the record page, not carried in the edit
     // list: a take is captured once, at one rate, and everything downstream
     // (meta.json, frames.csv, the export's "follow the clip" option) reads it
@@ -1134,31 +1140,32 @@ pub struct FitDto {
 
 /// What the viewport will really be on this monitor, so the UI can say "the
 /// screen is too small for this zoom" before a take is wasted.
-pub fn viewport_fit(edit: String, monitor: Option<i32>) -> FitDto {
+pub fn viewport_fit(edit: String, monitor: Option<i32>) -> Result<FitDto, String> {
     let mut s = Settings::default();
-    parse_edit(&edit).cam.apply(&mut s);
+    parse_edit(&edit).cam.apply(&mut s)?;
+    s.output_size()?;
     let mons = list_monitors();
     let idx = monitor.unwrap_or(0).max(0) as usize;
     let m = mons.get(idx).or_else(|| mons.first());
     let Some(m) = m else {
-        return FitDto {
+        return Ok(FitDto {
             requested: [0.0, 0.0],
             actual: [0.0, 0.0],
             limited: false,
             effective_zoom: s.zoom,
             monitor: [0; 4],
-        };
+        });
     };
     let (rw, rh) = mc_engine::camera::requested_viewport(&s);
     let (aw, ah, limited) =
         mc_engine::camera::fit_viewport(&s, mc_engine::camera::IRect::new(m.x, m.y, m.w, m.h));
-    FitDto {
+    Ok(FitDto {
         requested: [rw, rh],
         actual: [aw, ah],
         limited,
         effective_zoom: s.out_width as f32 / aw.max(1.0),
         monitor: [m.x, m.y, m.w, m.h],
-    }
+    })
 }
 
 pub fn record_status() -> RecStatus {
@@ -1205,6 +1212,80 @@ pub fn record_stop() -> Result<String, String> {
 //  Proxy render (low-res cut used for smooth playback)
 // ============================================================
 
+fn proxy_width(s: &Settings, height: u32) -> Result<i32, String> {
+    let (w, h) = s.output_size()?;
+    let scale = (height.clamp(180, 1080) as f64 / h as f64).min(1.0);
+    let width = ((w as f64 * scale).round() as i32).max(16) & !1;
+    s.output_size_for_width(width)?;
+    Ok(width)
+}
+
+#[cfg(test)]
+mod aspect_tests {
+    use super::*;
+
+    #[test]
+    fn full_source_previews_preserve_time_and_reuse_cache() {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+        let ff = find_ffmpeg().expect("FFmpeg required for preview integration test");
+        let dir = std::env::temp_dir().join(format!("mc-source-preview-{}-{}",
+            std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&dir).unwrap();
+        let master = dir.join("master.mp4");
+        let input = Command::new(&ff).creation_flags(0x08000000)
+            .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=60:duration=4",
+                "-c:v", "libx264", "-threads", "4", "-preset", "ultrafast"]).arg(&master).output().unwrap();
+        assert!(input.status.success(), "{}", String::from_utf8_lossy(&input.stderr));
+        let dir_str = dir.to_string_lossy().to_string();
+        for (height, size) in [(480, "854x480"), (720, "1280x720")] {
+            let path = source_preview(dir_str.clone(), height, next_source_preview()).unwrap();
+            let file = std::path::Path::new(&path);
+            let modified = file.metadata().unwrap().modified().unwrap();
+            assert_eq!(source_preview(dir_str.clone(), height, next_source_preview()).unwrap(), path);
+            assert_eq!(file.metadata().unwrap().modified().unwrap(), modified);
+            let decode = Command::new(&ff).creation_flags(0x08000000)
+                .args(["-hide_banner", "-ss", "3", "-i"]).arg(file)
+                .args(["-frames:v", "1", "-f", "null", "-"]).output().unwrap();
+            let info = String::from_utf8_lossy(&decode.stderr);
+            assert!(decode.status.success() && info.contains(size) && info.contains("30 fps")
+                && info.contains("frame=    1"), "{info}");
+            let duration = mc_engine::ffmpeg::media_duration(&ff, file);
+            assert!((duration - 4.0).abs() <= 1.0 / 30.0, "{duration}");
+            let start = Instant::now();
+            let decoded = Command::new(&ff).creation_flags(0x08000000)
+                .args(["-v", "error", "-threads", "2", "-i"]).arg(file)
+                .args(["-f", "null", "-"]).output().unwrap();
+            assert!(decoded.status.success());
+            println!("{size}: decoded {duration:.2} source seconds in {:.3}s including process startup",
+                start.elapsed().as_secs_f64());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn proxy_keeps_framing_and_invalid_params_do_not_replace_hotkey_settings() {
+        let mut s = Settings::default();
+        parse_edit("aspect 6\naspect_custom 2 1").cam.apply(&mut s).unwrap();
+        let before = mc_engine::camera::requested_viewport(&s);
+        assert_eq!(proxy_width(&s, 480).unwrap(), 960);
+        assert_eq!(s.output_size_for_width(960).unwrap(), (960, 480));
+        assert_eq!(mc_engine::camera::requested_viewport(&s), before);
+        assert_eq!(before, (1080.0, 540.0));
+
+        let saved = last_start().lock().unwrap().clone();
+        let edit = "aspect 6\naspect_custom 2.39 1".to_string();
+        preview_set_params(edit.clone()).unwrap();
+        assert_eq!(last_start().lock().unwrap().0, edit);
+        assert!(preview_set_params("aspect 6\naspect_custom 1 0".into()).is_err());
+        assert!(record_start("aspect 6\naspect_custom 1 0".into(), None, None,
+            None, None, None, None).is_err());
+        assert_eq!(last_start().lock().unwrap().0, edit);
+        assert!(!recording_active());
+        *last_start().lock().unwrap() = saved;
+    }
+}
+
 /// Renders one output-time slice of the proxy.
 ///
 /// A long take takes minutes to bake end to end, and only the stretch being
@@ -1221,11 +1302,8 @@ pub fn render_proxy_segment(
 ) -> Result<String, String> {
     let clip = load_clip(std::path::Path::new(&dir))?;
     let ff = find_ffmpeg().ok_or("找不到 ffmpeg.exe")?;
-    let (mut s, e) = build_settings(&dir, &edit)?;
-
-    let h = (height.clamp(180, 1080)) & !1;
-    let aspect = mc_engine::settings::aspect_value(s.aspect_idx);
-    s.out_width = ((h as f32 * aspect).round() as i32).max(16) & !1;
+    let (s, e) = build_settings(&dir, &edit)?;
+    let output_width = proxy_width(&s, height)?;
 
     let start = (from_sec.max(0.0) * s.fps as f64).floor() as i32;
     let count = (((to_sec.max(0.0) - from_sec.max(0.0)) * s.fps as f64).round() as i32).max(1);
@@ -1259,6 +1337,7 @@ pub fn render_proxy_segment(
         mc_engine::ffmpeg::VideoFormat::Mp4H264,
         30,
         mc_engine::render::FrameRange { start, count },
+        Some(output_width),
         |done, total| {
             EXPORT_DONE.store(done, Ordering::Relaxed);
             EXPORT_TOTAL.store(total, Ordering::Relaxed);
@@ -1273,11 +1352,8 @@ pub fn render_proxy_segment(
 pub fn render_proxy(dir: String, edit: String, height: u32) -> Result<String, String> {
     let clip = load_clip(std::path::Path::new(&dir))?;
     let ff = find_ffmpeg().ok_or("找不到 ffmpeg.exe")?;
-    let (mut s, e) = build_settings(&dir, &edit)?;
-
-    let h = (height.clamp(180, 1080)) & !1;
-    let aspect = mc_engine::settings::aspect_value(s.aspect_idx);
-    s.out_width = ((h as f32 * aspect).round() as i32).max(16) & !1;
+    let (s, e) = build_settings(&dir, &edit)?;
+    let output_width = proxy_width(&s, height)?;
 
     let out = PathBuf::from(&dir).join("proxy.mp4");
     // A long take takes minutes here, so it reports progress and can be
@@ -1289,7 +1365,7 @@ pub fn render_proxy(dir: String, edit: String, height: u32) -> Result<String, St
         *k = "proxy".into();
     }
     EXPORT_ACTIVE.store(true, Ordering::Relaxed);
-    let rendered = mc_engine::render_clip(
+    let rendered = mc_engine::render::render_clip_range(
         &clip,
         &ff,
         &out,
@@ -1297,6 +1373,8 @@ pub fn render_proxy(dir: String, edit: String, height: u32) -> Result<String, St
         &e,
         mc_engine::ffmpeg::VideoFormat::Mp4H264,
         30,
+        mc_engine::render::FrameRange::ALL,
+        Some(output_width),
         |done, total| {
             EXPORT_DONE.store(done, Ordering::Relaxed);
             EXPORT_TOTAL.store(total, Ordering::Relaxed);
@@ -1326,6 +1404,66 @@ pub fn media_path(dir: String, which: String) -> Result<String, String> {
 
 pub fn proxy_exists(dir: String) -> bool {
     PathBuf::from(&dir).join("proxy.mp4").is_file()
+}
+
+// Only the selected take and quality need an encoder. Keep the child here so
+// changing the selection or closing the window can stop a long encode.
+static SOURCE_JOB: Mutex<(u64, Option<(std::process::Child, PathBuf)>)> = Mutex::new((0, None));
+
+pub fn next_source_preview() -> u64 {
+    let mut job = SOURCE_JOB.lock().unwrap();
+    job.0 += 1;
+    if let Some((mut child, tmp)) = job.1.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_file(tmp);
+    }
+    job.0
+}
+
+pub fn source_preview(dir: String, height: u32, id: u64) -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let master = PathBuf::from(media_path(dir, "master".into())?);
+    let max_w = match height {
+        0 => return Ok(master.display().to_string()),
+        480 => 854, 720 => 1280,
+        _ => return Err("不支持的预览清晰度".into()),
+    };
+    let meta = master.metadata().map_err(|e| e.to_string())?;
+    let modified = meta.modified().map_err(|e| e.to_string())?
+        .duration_since(std::time::UNIX_EPOCH).map_err(|e| e.to_string())?.as_nanos();
+    let out = master.with_file_name(format!("preview-{height}-{}-{modified}.mp4", meta.len()));
+    if out.metadata().is_ok_and(|m| m.len() > 0) { return Ok(out.display().to_string()); }
+    let ff = find_ffmpeg().ok_or("找不到 ffmpeg.exe")?;
+    let tmp = out.with_extension(format!("{}-{id}.tmp", std::process::id()));
+    let scale = format!("fps='if(gt(source_fps,0),min(source_fps,30),30)',scale=w='min(iw,{max_w})':h='min(ih,{height})':force_original_aspect_ratio=decrease:force_divisible_by=2:flags=fast_bilinear,setsar=1");
+    {
+        let mut job = SOURCE_JOB.lock().unwrap();
+        if job.0 != id { return Err("预览已切换".into()); }
+        let child = Command::new(ff).creation_flags(0x08004000) // hidden, below normal priority
+            .args(["-nostdin", "-loglevel", "error", "-y", "-threads", "2", "-i"]).arg(&master)
+            .args(["-map", "0:v:0", "-an", "-filter_threads", "1", "-vf", &scale,
+                "-c:v", "libx264", "-threads", "2", "-preset", "ultrafast", "-crf", "23",
+                "-g", "8", "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-f", "mp4"])
+            .arg(&tmp).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
+        job.1 = Some((child, tmp.clone()));
+    }
+    loop {
+        std::thread::sleep(Duration::from_millis(75));
+        let mut job = SOURCE_JOB.lock().unwrap();
+        if job.0 != id { return Err("预览已切换".into()); }
+        let child = &mut job.1.as_mut().unwrap().0;
+        let result = match child.try_wait() {
+            Ok(None) => continue,
+            Ok(Some(s)) if s.success() => std::fs::rename(&tmp, &out).map_err(|e| e.to_string()),
+            Ok(Some(s)) => Err(format!("预览编码失败 ({s})")),
+            Err(e) => { let _ = child.kill(); let _ = child.wait(); Err(e.to_string()) }
+        };
+        job.1 = None;
+        if result.is_err() { let _ = std::fs::remove_file(&tmp); }
+        return result.map(|_| out.display().to_string());
+    }
 }
 
 /// The proxy segment that covers a given output second, as
@@ -1558,17 +1696,18 @@ fn monitor_rect(which: Option<i32>) -> mc_engine::IRect {
 }
 
 pub fn preview_start(edit: String, monitor: Option<i32>) -> Result<(), String> {
-    *last_start().lock().unwrap() = (edit.clone(), monitor, None);
-    preview_stop();
-    mc_engine::hud::start();
+    let mut s = Settings::default();
+    parse_edit(&edit).cam.apply(&mut s)?;
+    s.output_size()?;
 
     let mon = monitor_rect(monitor);
     if mon.w <= 0 || mon.h <= 0 {
         return Err("无法获取显示器尺寸".into());
     }
 
-    let mut s = Settings::default();
-    parse_edit(&edit).cam.apply(&mut s);
+    *last_start().lock().unwrap() = (edit.clone(), monitor, None);
+    preview_stop();
+    mc_engine::hud::start();
 
     let sink = mc_engine::recorder::new_sink();
     let params = Arc::new(Mutex::new(s));
@@ -1716,13 +1855,17 @@ pub fn preview_stop() {
     }
 }
 
-pub fn preview_set_params(edit: String) {
+pub fn preview_set_params(edit: String) -> Result<(), String> {
+    let mut s = Settings::default();
+    parse_edit(&edit).cam.apply(&mut s)?;
+    s.output_size()?;
+    // Global recording hotkeys use this even when the preview is stopped.
+    last_start().lock().unwrap().0 = edit;
     let g = preview().lock().unwrap();
     if let Some(e) = g.as_ref() {
-        let mut s = Settings::default();
-        parse_edit(&edit).cam.apply(&mut s);
         *e.params.lock().unwrap() = s;
     }
+    Ok(())
 }
 
 /// Latest follow-cam frame as a JPEG data URL (works while recording too).

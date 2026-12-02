@@ -108,10 +108,10 @@ async fn export_cancel() {
 }
 
 #[tauri::command]
-async fn viewport_fit(edit: String, monitor: Option<i32>) -> mc_api::FitDto {
+async fn viewport_fit(edit: String, monitor: Option<i32>) -> Result<mc_api::FitDto, String> {
     tauri::async_runtime::spawn_blocking(move || mc_api::viewport_fit(edit, monitor))
         .await
-        .unwrap_or_else(|_| mc_api::viewport_fit(String::new(), None))
+        .map_err(|e| format!("viewport_fit thread: {e}"))?
 }
 
 #[tauri::command]
@@ -207,7 +207,7 @@ async fn preview_stop() -> Result<(), String> {
 async fn preview_set_params(edit: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || mc_api::preview_set_params(edit))
         .await
-        .map_err(|e| format!("preview_set_params thread: {e}"))
+        .map_err(|e| format!("preview_set_params thread: {e}"))?
 }
 
 #[tauri::command]
@@ -242,6 +242,13 @@ fn hud_get_config() -> (i32, bool, bool) {
 #[tauri::command]
 fn hud_get() -> bool {
     mc_api::hud_get()
+}
+
+#[tauri::command]
+async fn source_preview(dir: String, height: u32) -> Result<String, String> {
+    let id = mc_api::next_source_preview();
+    tauri::async_runtime::spawn_blocking(move || mc_api::source_preview(dir, height, id))
+        .await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -598,6 +605,7 @@ fn main() {
             proxy_segment_at,
             proxy_segment_list,
             media_path,
+            source_preview,
             preview_start,
             preview_stop,
             list_monitors,
@@ -624,6 +632,7 @@ fn main() {
             // held the file open, leaving an unplayable master with no meta.json:
             // the take existed on disk and was invisible in the library.
             if let tauri::WindowEvent::CloseRequested { .. } = event {
+                mc_api::next_source_preview();
                 if mc_api::recording_active() {
                     mc_engine::mc_info!("app", "窗口关闭：先结束录制再退出");
                     match mc_api::record_stop() {

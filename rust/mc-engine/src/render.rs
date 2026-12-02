@@ -183,7 +183,7 @@ pub fn render_clip(
     crf: i32,
     progress: impl FnMut(i32, i32) -> bool,
 ) -> Result<RenderSummary, String> {
-    render_clip_range(clip, ffmpeg, out, s, edit, fmt, crf, FrameRange::ALL, progress)
+    render_clip_range(clip, ffmpeg, out, s, edit, fmt, crf, FrameRange::ALL, None, progress)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -196,13 +196,12 @@ pub fn render_clip_range(
     fmt: VideoFormat,
     crf: i32,
     range: FrameRange,
+    output_width: Option<i32>,
     mut progress: impl FnMut(i32, i32) -> bool,
 ) -> Result<RenderSummary, String> {
-    let out_w = s.out_width & !1;
-    let out_h = s.out_height();
-    if out_w < 16 || out_h < 16 {
-        return Err("输出尺寸过小".into());
-    }
+    s.output_size()?;
+    // Encoding resolution can change without moving the follow-camera.
+    let (out_w, out_h) = s.output_size_for_width(output_width.unwrap_or(s.out_width))?;
 
     let (path, bake_ms) = bake_path(clip, s, edit);
     if let Ok(dump) = std::env::var("MC_DUMP_RECTS") {
@@ -400,7 +399,7 @@ pub fn render_clip_range(
                 let sc = out_w as f32 / rw as f32;
                 // same rule as the live recorder, taken from the baked rect so an
                 // export matches what was on screen while recording
-                let grow = crate::camera::growth_factor(rw as f32, out_w, s.zoom);
+                let grow = crate::camera::growth_factor(rw as f32, s.out_width, s.zoom);
                 draw(
                     &mut crop_buf,
                     out_w,

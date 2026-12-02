@@ -15,6 +15,7 @@ pub struct RenderOpts {
     pub follow: f32,
     pub look: f32,
     pub aspect: i32,
+    pub custom_aspect: Option<[f64; 2]>,
     pub width: i32,
     pub fps: i32,
     /// dead zone in percent of the viewport width; -1 keeps meta.json's value
@@ -36,6 +37,7 @@ impl Default for RenderOpts {
             follow: -1.0,
             look: -1.0,
             aspect: -1,
+            custom_aspect: None,
             width: -1,
             fps: -1,
             dz: -1.0,
@@ -46,7 +48,19 @@ impl Default for RenderOpts {
 }
 
 impl RenderOpts {
-    pub fn apply(&self, s: &mut Settings) {
+    pub fn apply(&self, s: &mut Settings) -> Result<(), String> {
+        // A custom override is one complete pair; never combine two layers.
+        if self.aspect == crate::settings::CUSTOM_ASPECT as i32 {
+            let pair = self.custom_aspect.ok_or("自定义比例缺少宽和高")?;
+            if pair.iter().any(|v| !v.is_finite() || *v <= 0.0) {
+                return Err("自定义比例的宽和高必须是有限正数".into());
+            }
+            s.custom_aspect = pair;
+        } else if let Some(pair) = self.custom_aspect {
+            if pair.iter().all(|v| v.is_finite() && *v > 0.0) {
+                s.custom_aspect = pair;
+            }
+        }
         if self.zoom > 0.0 {
             s.zoom = self.zoom;
         }
@@ -68,7 +82,10 @@ impl RenderOpts {
         if self.look >= 0.0 {
             s.lookahead_ms = self.look;
         }
-        if self.aspect >= 0 && (self.aspect as usize) < crate::settings::ASPECTS.len() {
+        if self.aspect >= 0 {
+            if self.aspect as usize > crate::settings::CUSTOM_ASPECT {
+                return Err("未知画面比例".into());
+            }
             s.aspect_idx = self.aspect as usize;
         }
         if self.width > 0 {
@@ -86,6 +103,7 @@ impl RenderOpts {
         if self.clk >= 0 {
             s.click_ring = self.clk != 0;
         }
+        Ok(())
     }
 }
 
@@ -309,6 +327,14 @@ pub fn parse_edit(text: &str) -> EditList {
             "follow" => e.cam.follow = rest.parse().unwrap_or(e.cam.follow),
             "look" => e.cam.look = rest.parse().unwrap_or(e.cam.look),
             "aspect" => e.cam.aspect = rest.parse().unwrap_or(e.cam.aspect),
+            "aspect_custom" => {
+                let v: Vec<_> = rest.split_whitespace().collect();
+                e.cam.custom_aspect = Some(if v.len() == 2 {
+                    [v[0].parse().unwrap_or(f64::NAN), v[1].parse().unwrap_or(f64::NAN)]
+                } else {
+                    [f64::NAN; 2]
+                });
+            }
             "width" => e.cam.width = rest.parse().unwrap_or(e.cam.width),
             "fps" => e.cam.fps = rest.parse().unwrap_or(e.cam.fps),
             "dz" => e.cam.dz = rest.parse().unwrap_or(e.cam.dz),
@@ -465,6 +491,33 @@ pub fn build_frame_map(frame_count: i32, fps: i32, edit: &EditList) -> Vec<i32> 
         }
     }
     map
+}
+
+#[cfg(test)]
+mod aspect_tests {
+    use super::*;
+    use crate::settings::CUSTOM_ASPECT;
+
+    #[test]
+    fn custom_pair_is_atomic_and_presets_override_it() {
+        let mut s = Settings::default();
+        parse_edit("aspect 6\naspect_custom 2.39 1\nwidth 1080").cam.apply(&mut s).unwrap();
+        assert_eq!(s.aspect_idx, CUSTOM_ASPECT);
+        assert_eq!(s.custom_aspect, [2.39, 1.0]);
+        assert_eq!(s.output_size().unwrap(), (1080, 452));
+        parse_edit("width 1920\ntrim 0 1").cam.apply(&mut s).unwrap();
+        assert_eq!(s.custom_aspect, [2.39, 1.0]);
+        assert_eq!(s.output_size().unwrap(), (1920, 802));
+        for text in ["aspect 6", "aspect 6\naspect_custom 4", "aspect 6\naspect_custom 0 1",
+            "aspect 6\naspect_custom -1 2", "aspect 6\naspect_custom NaN 1",
+            "aspect 6\naspect_custom 1 inf", "aspect 6\naspect_custom 1 2 3"]
+        {
+            assert!(parse_edit(text).cam.apply(&mut s).is_err(), "{text}");
+        }
+        parse_edit("aspect 0\naspect_custom bad pair").cam.apply(&mut s).unwrap();
+        assert_eq!(s.aspect_idx, 0);
+        assert_eq!(s.output_size().unwrap(), (1920, 1080));
+    }
 }
 
 #[cfg(test)]

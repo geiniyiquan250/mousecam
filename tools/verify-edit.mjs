@@ -310,6 +310,13 @@ const rect = (cdp, id) => cdp.eval(`(() => { const r = document.getElementById('
   // ---------- 3) proxy ----------
   // The proxy is baked in segments around the playhead, so what matters is that
   // a segment exists and the follow view is playing it.
+  const savedQuality = await cdp.eval(`document.getElementById('previewQuality').value`);
+  const chooseQuality = (value) => cdp.eval(`(async () => {
+    const sel = document.getElementById('previewQuality');
+    sel.value = ${JSON.stringify(value)};
+    await sel.onchange();
+  })()`);
+  await chooseQuality('0');
   const hadProxy = await cdp.eval(`window.__mc.proxySegs.length > 0`);
   if (!hadProxy) {
     await cdp.eval(`document.getElementById('btnProxy').click()`);
@@ -325,6 +332,7 @@ const rect = (cdp, id) => cdp.eval(`(() => { const r = document.getElementById('
   check('代理分段已就绪', segCount > 0, `${segCount} 段`);
   check('跟拍视口使用视频', videoOn === true);
   await cdp.shot(path.join(outDir, '49_proxy.png'));
+  await chooseQuality(savedQuality);
 
   // ---------- 4) playback advances through the video ----------
   // Start a quarter into the clip: a short clip would otherwise finish before the

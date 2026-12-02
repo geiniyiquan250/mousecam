@@ -5,6 +5,7 @@
 //! them. This is the end-to-end case: it runs the recorder, then reads the take
 //! back the way the editor does and asserts the parts agree.
 
+use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -118,10 +119,16 @@ fn synthetic_take_is_self_describing() {
         clip.frame_count
     );
 
-    // And the follow video has to be a real file, not a header.
+    // A short, highly compressed follow video can still contain valid frames.
     let camera = out_dir.join("camera.mp4");
-    let size = std::fs::metadata(&camera).map(|m| m.len()).unwrap_or(0);
-    assert!(size > 10_000, "camera.mp4 is {size} bytes");
+    let decoded = std::process::Command::new(&ffmpeg)
+        .creation_flags(0x08000000)
+        .args(["-v", "error", "-xerror", "-abort_on", "empty_output", "-i"])
+        .arg(&camera)
+        .args(["-map", "0:v:0", "-f", "null", "-"])
+        .output()
+        .expect("decode camera.mp4");
+    assert!(decoded.status.success(), "{}", String::from_utf8_lossy(&decoded.stderr));
 
     // Real encodes exercise the output-size override; their camera paths must
     // match even when the proxy is half the size or only covers a segment.
@@ -142,7 +149,6 @@ fn synthetic_take_is_self_describing() {
             Some(320), |_, _| true).unwrap();
         assert!(result.frames > 0);
         assert_eq!(std::fs::read_to_string(&rects).unwrap(), expected_rects);
-        use std::os::windows::process::CommandExt;
         let info = std::process::Command::new(&ffmpeg).creation_flags(0x08000000)
             .args(["-hide_banner", "-i"]).arg(&out).output().unwrap();
         assert!(String::from_utf8_lossy(&info.stderr).contains("320x134"));
